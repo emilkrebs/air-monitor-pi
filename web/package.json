@@ -9,6 +9,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@tanstack/charts": "^1.5.1",
     "preact": "^11.3.0"
   },
   "devDependencies": {

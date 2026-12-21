@@ -149,30 +149,15 @@ footer {
   font-size: 0.85rem;
 }
 
-svg {
-  display: block;
-  width: 100%;
-  height: auto;
-}
-
-svg text {
-  fill: var(--muted);
-  font-size: 11px;
-}
-
-.grid {
-  stroke: var(--grid);
-}
-
-.line {
-  fill: none;
-  stroke: var(--accent);
-  stroke-width: 2;
-  stroke-linejoin: round;
-}
-
-.dot {
-  fill: var(--accent);
+.chart {
+  --ts-chart-focus-fill: var(--card);
+  --ts-chart-crosshair-label-halo: var(--card);
+  --ts-chart-tooltip-background: var(--card);
+  --ts-chart-tooltip-color: var(--text);
+  --ts-chart-tooltip-border: 1px solid var(--grid);
+  --ts-chart-tooltip-border-radius: 10px;
+  --ts-chart-tooltip-shadow: 0 6px 20px rgb(0 0 0 / 0.15);
+  font-variant-numeric: tabular-nums;
 }
 
 footer {

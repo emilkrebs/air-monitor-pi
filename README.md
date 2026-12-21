@@ -71,7 +71,7 @@ If the program fails with `Permission denied` on `/dev/i2c-1`, add the user to t
 
 ## Web dashboard and log
 
-Open `http://<hostname>.local:8080` on any device on the same network. The dashboard shows the current readings, whether they are live, and charts of the last 24 hours. It updates every two seconds. It has no login, so don't expose port 8080 to the internet.
+Open `http://<hostname>.local:8080` on any device on the same network. The dashboard shows the current readings, whether they are live, and charts of the last 24 hours (drawn with [TanStack Charts](https://tanstack.com/charts)). Hover over a chart, or focus it and use the arrow keys, to see the exact values at that minute in all three charts. It updates every two seconds. It has no login, so don't expose port 8080 to the internet.
 
 Every minute, a reading is appended to `air-monitor.csv` in the program's working directory (`~/air-monitor.csv` when started as above). The file grows by about 50 KB per day (about 19 MB per year):
 

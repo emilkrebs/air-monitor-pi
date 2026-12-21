@@ -1,4 +1,13 @@
-import { useEffect, useRef, useState } from 'preact/hooks'
+import { areaY, defineChart, lineY } from '@tanstack/charts'
+import { crosshair } from '@tanstack/charts/crosshair'
+import { createChartCursor, cursorHost } from '@tanstack/charts/cursor'
+import { dot } from '@tanstack/charts/dot'
+import { decorative } from '@tanstack/charts/mark/decorative'
+import { Chart } from '@tanstack/charts/preact'
+import { scaleLinear } from '@tanstack/charts/scales/linear'
+import { scaleUtc } from '@tanstack/charts/scales/time'
+import { tooltip } from '@tanstack/charts/tooltip'
+import { useEffect, useMemo, useState } from 'preact/hooks'
 
 type Sample = { time_ms: number; co2_ppm: number; temperature_c: number; humidity_percent: number }
 type Latest = { sample: Sample | null; age_seconds: number | null; stale: boolean }
@@ -102,7 +111,7 @@ export function App() {
         ))}
       </section>
       {METRICS.map((metric) => (
-        <Chart key={metric.key} metric={metric} history={history.data} />
+        <HistoryChart key={metric.key} metric={metric} history={history.data} />
       ))}
       <footer>
         <a href="/readings.csv">Download the CSV log</a>
@@ -131,35 +140,27 @@ function Card({ metric, sample, live, history }: { metric: Metric; sample: Sampl
   )
 }
 
-const H = 200
-const PAD = { left: 40, right: 28, top: 12, bottom: 24 }
-const HOUR = 3_600_000
+// Hovering one chart shows the same moment on the others.
+const cursor = createChartCursor<Date, number>()
 
-// Draw in real pixels so labels stay readable on phones instead of scaling with the chart.
-function useWidth<T extends Element>() {
-  const ref = useRef<T>(null)
-  const [width, setWidth] = useState(640)
-  useEffect(() => {
-    const observer = new ResizeObserver(([entry]) => setWidth(Math.max(entry.contentRect.width, 240)))
-    observer.observe(ref.current!)
-    return () => observer.disconnect()
-  }, [])
-  return [ref, width] as const
+type Point = { time: Date; value: number | null }
+
+function clock(time: Date) {
+  return time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 }
 
-function Chart({ metric, history }: { metric: Metric; history?: History }) {
-  const [ref, W] = useWidth<HTMLElement>()
-  const title = `${metric.label} · last 24 h`
-  if (!history?.samples.length) {
-    return (
-      <section ref={ref} class={`chart ${metric.key}`}>
-        <h2>{title}</h2>
-        <p class="empty">{history ? 'No samples logged yet. One is written every minute.' : 'Loading…'}</p>
-      </section>
-    )
-  }
+// Local full hours divisible by `every`, so ticks land on 00:00, 06:00, … in the viewer's time zone.
+function hourTicks(start: number, end: number, every: number) {
+  const tick = new Date(start)
+  tick.setMinutes(0, 0, 0)
+  do tick.setHours(tick.getHours() + 1)
+  while (tick.getHours() % every)
+  const ticks: Date[] = []
+  for (; tick.getTime() <= end; tick.setHours(tick.getHours() + every)) ticks.push(new Date(tick))
+  return ticks
+}
 
-  const { now_ms, window_ms, interval_ms, samples } = history
+function chartFor(metric: Metric, { now_ms, window_ms, interval_ms, samples }: History) {
   const start = now_ms - window_ms
   const values = samples.map(metric.pick)
   const min = Math.min(...values)
@@ -168,45 +169,86 @@ function Chart({ metric, history }: { metric: Metric; history?: History }) {
   const { step } = metric
   const lo = Math.floor((min - pad) / step) * step
   const hi = Math.max(Math.ceil((max + pad) / step) * step, lo + step)
-  const x = (t: number) => PAD.left + ((t - start) / window_ms) * (W - PAD.left - PAD.right)
-  const y = (v: number) => PAD.top + (1 - (v - lo) / (hi - lo)) * (H - PAD.top - PAD.bottom)
 
-  // Start a new line segment where samples are missing (sensor failures, program restarts).
-  const line = samples
-    .map((s, i) => {
-      const gap = i === 0 || s.time_ms - samples[i - 1].time_ms > interval_ms * 2.5
-      return `${gap ? 'M' : 'L'}${x(s.time_ms).toFixed(1)},${y(metric.pick(s)).toFixed(1)}`
-    })
-    .join('')
+  // A null value breaks the line where samples are missing (sensor failures, program restarts).
+  const points: Point[] = []
+  samples.forEach((s, i) => {
+    const previous = samples[i - 1]
+    if (previous && s.time_ms - previous.time_ms > interval_ms * 2.5) {
+      points.push({ time: new Date(previous.time_ms + interval_ms), value: null })
+    }
+    points.push({ time: new Date(s.time_ms), value: metric.pick(s) })
+  })
+  const last = points[points.length - 1]
 
-  const tick = new Date(start)
-  tick.setMinutes(0, 0, 0)
-  do tick.setHours(tick.getHours() + 1)
-  while (tick.getHours() % 6)
-  const xTicks: number[] = []
-  for (let t = tick.getTime(); t <= now_ms; t += 6 * HOUR) xTicks.push(t)
-  const last = samples[samples.length - 1]
+  const drawing = defineChart({
+    chart: ({ width }) => ({
+      marks: [
+        decorative(areaY(points, { x: 'time', y1: lo, y2: 'value', fill: 'url(#fill)', fillOpacity: 1 })),
+        crosshair<Date, number>({ x: { label: { format: clock } }, y: false }),
+        lineY(points, { x: 'time', y: 'value', stroke: 'var(--accent)', strokeWidth: 2 }),
+        decorative(dot([last], { x: 'time', y: 'value', r: 3.5, fill: 'var(--accent)' })),
+      ],
+      scales: {
+        x: {
+          scale: scaleUtc().domain([start, now_ms]),
+          axis: { line: false, ticks: { values: hourTicks(start, now_ms, width < 560 ? 6 : 3), format: clock, size: 0 } },
+        },
+        y: {
+          scale: scaleLinear().domain([lo, hi]),
+          grid: { stroke: 'var(--grid)', strokeOpacity: 1 },
+          axis: { line: false, ticks: { count: 4, size: 0, format: (v: number) => String(Number(v.toFixed(metric.digits))) } },
+        },
+      },
+      gradients: [
+        {
+          id: 'fill',
+          x1: 0,
+          y1: 0,
+          x2: 0,
+          y2: 1,
+          stops: [
+            { offset: 0, color: 'var(--accent)', opacity: 0.3 },
+            { offset: 1, color: 'var(--accent)', opacity: 0 },
+          ],
+        },
+      ],
+      clip: true,
+      theme: { foreground: 'var(--text)', muted: 'var(--muted)' },
+    }),
+  })
+  return defineChart(drawing, {
+    focus: 'nearest-x',
+    maxFocusDistance: Number.POSITIVE_INFINITY,
+    cursor: { use: cursorHost, controller: cursor, mode: 'focus', match: 'x' },
+    tooltip: {
+      use: tooltip,
+      placement: ['top', 'right', 'left', 'bottom'],
+      content: ([point]) => ({
+        title: point.xValue.toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' }),
+        rows: [{ label: metric.label, value: format(point.yValue, metric), color: 'var(--accent)' }],
+      }),
+    },
+  })
+}
 
+function HistoryChart({ metric, history }: { metric: Metric; history?: History }) {
+  const definition = useMemo(() => (history?.samples.length ? chartFor(metric, history) : null), [metric, history])
+  const title = `${metric.label} · last 24 h`
+  const values = history?.samples.map(metric.pick) ?? []
   return (
-    <section ref={ref} class={`chart ${metric.key}`}>
+    <section class={`chart ${metric.key}`}>
       <h2>{title}</h2>
-      <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${title}, ${format(min, metric)} to ${format(max, metric)}`}>
-        {[lo, (lo + hi) / 2, hi].map((v) => (
-          <g key={v}>
-            <line class="grid" x1={PAD.left} x2={W - PAD.right} y1={y(v)} y2={y(v)} />
-            <text x={PAD.left - 6} y={y(v)} text-anchor="end" dominant-baseline="middle">
-              {Number(v.toFixed(metric.digits))}
-            </text>
-          </g>
-        ))}
-        {xTicks.map((t) => (
-          <text key={t} x={x(t)} y={H - 6} text-anchor="middle">
-            {new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-          </text>
-        ))}
-        <path class="line" d={line} />
-        <circle class="dot" cx={x(last.time_ms)} cy={y(metric.pick(last))} r="3.5" />
-      </svg>
+      {definition ? (
+        <Chart
+          definition={definition}
+          height={220}
+          ariaLabel={title}
+          ariaDescription={`${format(Math.min(...values), metric)} to ${format(Math.max(...values), metric)}`}
+        />
+      ) : (
+        <p class="empty">{history ? 'No samples logged yet. One is written every minute.' : 'Loading…'}</p>
+      )}
     </section>
   )
 }
