@@ -1,0 +1,184 @@
+:root {
+  color-scheme: light dark;
+  --bg: #f3f4f7;
+  --card: #ffffff;
+  --text: #1d2330;
+  --muted: #687284;
+  --grid: #e4e7ec;
+  --temperature: #e8590c;
+  --humidity: #1c7ed6;
+  --live: #2f9e44;
+  --stale: #f08c00;
+  --offline: #e03131;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  line-height: 1.4;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #101317;
+    --card: #1a1f26;
+    --text: #e7eaf0;
+    --muted: #8d97a7;
+    --grid: #2a313b;
+    --temperature: #ff922b;
+    --humidity: #4dabf7;
+  }
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.app {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 1.25rem;
+  display: grid;
+  gap: 1rem;
+}
+
+header {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  align-items: center;
+  justify-content: space-between;
+}
+
+h1 {
+  margin: 0;
+  font-size: 1.4rem;
+}
+
+h2 {
+  margin: 0 0 0.25rem;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.status {
+  display: inline-flex;
+  gap: 0.5rem;
+  align-items: center;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.status::before {
+  content: '';
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 50%;
+  background: var(--dot, var(--muted));
+}
+
+.status.live {
+  --dot: var(--live);
+}
+
+.status.live::before {
+  animation: pulse 2s ease-in-out infinite;
+}
+
+.status.stale {
+  --dot: var(--stale);
+}
+
+.status.offline {
+  --dot: var(--offline);
+}
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 1rem;
+}
+
+.card,
+.chart {
+  padding: 1rem 1.25rem;
+  border-radius: 14px;
+  background: var(--card);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.08);
+}
+
+.temperature {
+  --accent: var(--temperature);
+}
+
+.humidity {
+  --accent: var(--humidity);
+}
+
+.value {
+  margin: 0;
+  color: var(--accent);
+  font-size: 3rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  transition: opacity 0.3s;
+}
+
+.dim .value {
+  opacity: 0.45;
+}
+
+.unit {
+  margin-left: 0.25rem;
+  color: var(--muted);
+  font-size: 1.25rem;
+}
+
+.range,
+.empty,
+footer {
+  margin: 0.25rem 0 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+svg text {
+  fill: var(--muted);
+  font-size: 11px;
+}
+
+.grid {
+  stroke: var(--grid);
+}
+
+.line {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-linejoin: round;
+}
+
+.dot {
+  fill: var(--accent);
+}
+
+footer {
+  text-align: center;
+}
+
+a {
+  color: inherit;
+}
+
+@keyframes pulse {
+  50% {
+    opacity: 0.35;
+  }
+}

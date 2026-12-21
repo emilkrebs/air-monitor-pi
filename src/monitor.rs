@@ -15,8 +15,8 @@ pub const STALE_AFTER: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reading {
-    temperature_c: f64,
-    humidity_percent: f64,
+    pub temperature_c: f64,
+    pub humidity_percent: f64,
 }
 
 #[derive(Default)]
