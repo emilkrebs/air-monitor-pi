@@ -1,0 +1,9 @@
+[package]
+name = "air-monitor-pi"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+embedded-graphics = "0.8.2"
+linux-embedded-hal = { version = "0.5", default-features = false, features = ["i2c"] }
+ssd1306 = "0.10.0"
