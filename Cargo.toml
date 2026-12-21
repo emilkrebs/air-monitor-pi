@@ -12,4 +12,5 @@ tiny_http = "0.12"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 linux-embedded-hal = { version = "0.5", default-features = false, features = ["i2c"] }
+scd4x = "0.6"
 ssd1306 = "0.10.0"

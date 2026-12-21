@@ -5,6 +5,7 @@
   --text: #1d2330;
   --muted: #687284;
   --grid: #e4e7ec;
+  --co2: #7048e8;
   --temperature: #e8590c;
   --humidity: #1c7ed6;
   --live: #2f9e44;
@@ -21,6 +22,7 @@
     --text: #e7eaf0;
     --muted: #8d97a7;
     --grid: #2a313b;
+    --co2: #9775fa;
     --temperature: #ff922b;
     --humidity: #4dabf7;
   }
@@ -106,6 +108,10 @@ h2 {
   border-radius: 14px;
   background: var(--card);
   box-shadow: 0 1px 3px rgb(0 0 0 / 0.08);
+}
+
+.co2 {
+  --accent: var(--co2);
 }
 
 .temperature {

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks'
 
-type Sample = { time_ms: number; temperature_c: number; humidity_percent: number }
+type Sample = { time_ms: number; co2_ppm: number; temperature_c: number; humidity_percent: number }
 type Latest = { sample: Sample | null; age_seconds: number | null; stale: boolean }
 type History = { now_ms: number; window_ms: number; interval_ms: number; samples: Sample[] }
 type Metric = {
@@ -8,13 +8,17 @@ type Metric = {
   label: string
   unit: string
   pick: (sample: Sample) => number
+  digits: number
+  // The y-axis starts and ends on multiples of this.
+  step: number
   // Smallest y-axis span, so sensor noise doesn't look like big swings.
   minSpan: number
 }
 
 const METRICS: Metric[] = [
-  { key: 'temperature', label: 'Temperature', unit: '°C', pick: (s) => s.temperature_c, minSpan: 2 },
-  { key: 'humidity', label: 'Humidity', unit: '%', pick: (s) => s.humidity_percent, minSpan: 6 },
+  { key: 'co2', label: 'CO₂', unit: 'ppm', pick: (s) => s.co2_ppm, digits: 0, step: 100, minSpan: 200 },
+  { key: 'temperature', label: 'Temperature', unit: '°C', pick: (s) => s.temperature_c, digits: 1, step: 1, minSpan: 2 },
+  { key: 'humidity', label: 'Humidity', unit: '%', pick: (s) => s.humidity_percent, digits: 1, step: 1, minSpan: 6 },
 ]
 
 function usePoll<T>(url: string, everyMs: number) {
@@ -58,8 +62,8 @@ function ago(seconds: number) {
   return `${Math.round(seconds / 3600)} h`
 }
 
-function format(value: number, unit: string) {
-  return `${value.toFixed(1)} ${unit}`
+function format(value: number, metric: Metric) {
+  return `${value.toFixed(metric.digits)} ${metric.unit}`
 }
 
 export function App() {
@@ -80,7 +84,7 @@ export function App() {
 
   useEffect(() => {
     document.title = sample
-      ? `${METRICS.map((m) => format(m.pick(sample), m.unit)).join(' · ')} – Air monitor`
+      ? `${METRICS.map((m) => format(m.pick(sample), m)).join(' · ')} – Air monitor`
       : 'Air monitor'
   }, [sample])
 
@@ -115,12 +119,12 @@ function Card({ metric, sample, live, history }: { metric: Metric; sample: Sampl
     <article class={`card ${metric.key}${live ? '' : ' dim'}`}>
       <h2>{metric.label}</h2>
       <p class="value">
-        {sample ? metric.pick(sample).toFixed(1) : '--.-'}
+        {sample ? metric.pick(sample).toFixed(metric.digits) : metric.digits ? '--.-' : '---'}
         <span class="unit">{metric.unit}</span>
       </p>
       <p class="range">
         {values.length
-          ? `24 h: ${format(Math.min(...values), metric.unit)} – ${format(Math.max(...values), metric.unit)}`
+          ? `24 h: ${format(Math.min(...values), metric)} – ${format(Math.max(...values), metric)}`
           : '24 h: no data yet'}
       </p>
     </article>
@@ -161,8 +165,9 @@ function Chart({ metric, history }: { metric: Metric; history?: History }) {
   const min = Math.min(...values)
   const max = Math.max(...values)
   const pad = Math.max((max - min) * 0.15, (metric.minSpan - (max - min)) / 2, 0)
-  const lo = Math.floor(min - pad)
-  const hi = Math.max(Math.ceil(max + pad), lo + 1)
+  const { step } = metric
+  const lo = Math.floor((min - pad) / step) * step
+  const hi = Math.max(Math.ceil((max + pad) / step) * step, lo + step)
   const x = (t: number) => PAD.left + ((t - start) / window_ms) * (W - PAD.left - PAD.right)
   const y = (v: number) => PAD.top + (1 - (v - lo) / (hi - lo)) * (H - PAD.top - PAD.bottom)
 
@@ -185,12 +190,12 @@ function Chart({ metric, history }: { metric: Metric; history?: History }) {
   return (
     <section ref={ref} class={`chart ${metric.key}`}>
       <h2>{title}</h2>
-      <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${title}, ${format(min, metric.unit)} to ${format(max, metric.unit)}`}>
+      <svg viewBox={`0 0 ${W} ${H}`} role="img" aria-label={`${title}, ${format(min, metric)} to ${format(max, metric)}`}>
         {[lo, (lo + hi) / 2, hi].map((v) => (
           <g key={v}>
             <line class="grid" x1={PAD.left} x2={W - PAD.right} y1={y(v)} y2={y(v)} />
             <text x={PAD.left - 6} y={y(v)} text-anchor="end" dominant-baseline="middle">
-              {Number(v.toFixed(1))}
+              {Number(v.toFixed(metric.digits))}
             </text>
           </g>
         ))}

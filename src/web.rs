@@ -191,6 +191,7 @@ mod tests {
         let now_ms = history::unix_ms(SystemTime::now());
         let sample = |time_ms| Sample {
             time_ms,
+            co2_ppm: 840,
             temperature_c: 22.5,
             humidity_percent: 48.0,
         };
@@ -203,6 +204,7 @@ mod tests {
             dashboard.history.push(sample(now_ms));
         }
         let latest = json("/api/latest", &dashboard);
+        assert_eq!(latest["sample"]["co2_ppm"], 840);
         assert_eq!(latest["sample"]["temperature_c"], 22.5);
         assert_eq!(latest["stale"], false);
 
@@ -219,14 +221,14 @@ mod tests {
         let dashboard = Mutex::default();
         let log = std::env::temp_dir().join(format!("air-monitor-web-{}.csv", std::process::id()));
         assert_eq!(get("/readings.csv", &dashboard, &log).0, 404);
-        std::fs::write(&log, "time,temperature_c,humidity_percent\n")?;
+        std::fs::write(&log, "time,co2_ppm,temperature_c,humidity_percent\n")?;
         let (status, content_type, body) = get("/readings.csv", &dashboard, &log);
         std::fs::remove_file(&log)?;
         assert_eq!(
             (status, content_type.as_str()),
             (200, "text/csv; charset=utf-8")
         );
-        assert_eq!(body, b"time,temperature_c,humidity_percent\n");
+        assert_eq!(body, b"time,co2_ppm,temperature_c,humidity_percent\n");
         Ok(())
     }
 }

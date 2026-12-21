@@ -9,6 +9,7 @@ dependencies = [
  "embedded-graphics",
  "humantime",
  "linux-embedded-hal",
+ "scd4x",
  "serde",
  "serde_json",
  "ssd1306",
@@ -326,6 +327,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
+]
+
+[[package]]
+name = "scd4x"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "58bba96074083e0e8e04dd0139a3d64341f3b8e10ce0f2e2e4293c3cd7b7f701"
+dependencies = [
+ "embedded-hal",
+ "sensirion-i2c",
+]
+
+[[package]]
+name = "sensirion-i2c"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "640a03c95c176226cf159ae2727f7fe3245546022639d61459af46d2878aec06"
+dependencies = [
+ "embedded-hal",
 ]
 
 [[package]]

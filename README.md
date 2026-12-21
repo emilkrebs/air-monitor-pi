@@ -1,17 +1,16 @@
 # air-monitor-pi
 
-Room air-quality station in Rust. The Pi Zero W displays live DHT11 temperature and relative humidity on a 128x64 SSD1306 OLED. It also serves a live web dashboard (Preact) and logs a reading every minute to a CSV file.
+Room air-quality station in Rust. The Pi Zero W displays live CO2, temperature and relative humidity from a Sensirion SCD41 on a 128x64 SSD1306 OLED. It also serves a live web dashboard (Preact) and logs a reading every minute to a CSV file.
 
 ## Hardware
 
 - Raspberry Pi Zero W (V1.1, BCM2835 — ARMv6, 512 MB)
-- DHT11 — temperature and relative humidity (GPIO 4)
-- Sensirion SCD41 — CO2, temperature, humidity (I2C, 0x62; not required for the DHT11 display)
-- 0.96" OLED — I2C
+- Sensirion SCD41 — CO2, temperature and relative humidity (I2C, 0x62)
+- 0.96" OLED — I2C (0x3C or 0x3D)
 
 ## Wiring (40-pin header)
 
-Power off and unplug the Pi before wiring. The DHT11 uses its own data pin, not I2C. The OLED and optional SCD41 share SDA and SCL.
+Power off and unplug the Pi before wiring. The OLED and the SCD41 share the I2C bus: both connect to SDA and SCL. Pins 1 and 17 are both 3.3V, so each device gets its own supply pin.
 
 | Device | Device pin | Raspberry Pi physical pin |
 |---|---|---|
@@ -19,21 +18,18 @@ Power off and unplug the Pi before wiring. The DHT11 uses its own data pin, not 
 | OLED | GND | Pin 6 (GND) |
 | OLED | SDA | Pin 3 (GPIO 2 / SDA) |
 | OLED | SCL | Pin 5 (GPIO 3 / SCL) |
-| DHT11 | VCC / + | Pin 17 or 1 (3.3V) |
-| DHT11 | DATA / S | Pin 7 (GPIO 4) |
-| DHT11 | GND / - | Pin 14 (GND) |
 | SCD41 breakout | VCC | Pin 17 (3.3V) |
 | SCD41 breakout | GND | Pin 9 (GND) |
 | SCD41 breakout | SDA | Pin 3 (GPIO 2 / SDA) |
 | SCD41 breakout | SCL | Pin 5 (GPIO 3 / SCL) |
 
-For a bare four-pin DHT11, leave pin 3 on the sensor disconnected and add a 4.7–10 kΩ pull-up resistor between DATA and 3.3V. Most three-pin modules include the resistor. Follow the labels on the module.
+Use a 3.3V-compatible SCD41 breakout and follow the labels on the module. Keep the sensor a few centimetres away from the Pi and out of its warm air; otherwise the temperature reads high and the humidity low.
 
-Use a 3.3V-compatible SCD41 breakout if fitted. Share the 3.3V supply with a breadboard or splitter if needed.
+A DHT11 from an earlier version of this project is no longer used and can be removed.
 
 ## Build and deploy
 
-The program is cross-compiled on the Mac for the Pi Zero W (ARMv6) and copied over SSH. It tries OLED addresses `0x3C` and `0x3D` and refreshes the readings about every two seconds. The dashboard frontend in `web/` is built first and embedded in the binary, so only one file is copied.
+The program is cross-compiled on the Mac for the Pi Zero W (ARMv6) and copied over SSH. It tries OLED addresses `0x3C` and `0x3D`, starts the SCD41's periodic measurement (a new value every 5 seconds) and refreshes the display about every two seconds. The dashboard frontend in `web/` is built first and embedded in the binary, so only one file is copied.
 
 ### One-time setup
 
@@ -46,32 +42,15 @@ cargo install --locked cargo-zigbuild
 npm --prefix web ci                 # again whenever web/package-lock.json changes
 ```
 
-On the Pi, enable I2C and verify that the OLED is detected:
+On the Pi, enable I2C and verify that the OLED and the SCD41 are detected:
 
 ```sh
 sudo raspi-config nonint do_i2c 0   # or: sudo raspi-config → Interface Options → I2C
 sudo apt install -y i2c-tools
-i2cdetect -y 1                      # the OLED should appear at 3c (or 3d)
+i2cdetect -y 1                      # the OLED should appear at 3c (or 3d), the SCD41 at 62
 ```
 
-Enable the Pi's DHT11 driver by adding this line once under `[all]` in `/boot/firmware/config.txt` (`/boot/config.txt` on Bullseye), then reboot:
-
-```ini
-dtoverlay=dht11,gpiopin=4
-```
-
-For a quick test without rebooting, run `sudo dtoverlay dht11 gpiopin=4` instead if the driver isn't already loaded. This lasts until the next reboot. Don't enable `w1-gpio` on the same pin.
-
-On the Pi, verify the driver and readings:
-
-```sh
-grep -H . /sys/bus/iio/devices/iio:device*/name
-# Use the directory whose name starts with dht11, e.g. dht11@4:
-cd /sys/bus/iio/devices/iio:device0
-cat in_temp_input in_humidityrelative_input
-```
-
-For example, `24100` and `51300` mean 24.1°C and 51.3% relative humidity. The program finds the DHT11 by name even if its device number changes.
+If you enabled the DHT11 driver for an earlier version, remove the `dtoverlay=dht11,gpiopin=4` line from `/boot/firmware/config.txt` (`/boot/config.txt` on Bullseye) and reboot. The program no longer uses it.
 
 ### Build, copy, run
 
@@ -84,7 +63,7 @@ scp target/arm-unknown-linux-gnueabihf/release/air-monitor-pi <username>@<hostna
 ssh -t <username>@<hostname>.local ./air-monitor-pi
 ```
 
-The program runs while the SSH session is open; to keep it running, [install it as a service](#run-at-boot). Stop the program (Ctrl+C) or the service before copying a new build.
+It prints `OLED found at 0x3C` and `SCD41 found (serial …)`, and the first measurement appears on the display about 5 seconds later. The program runs while the SSH session is open; to keep it running, [install it as a service](#run-at-boot). Stop the program (Ctrl+C) or the service before copying a new build.
 
 The `.2.31` suffix links against glibc 2.31, so the binary runs on Raspberry Pi OS Bullseye and newer. Do not use the `armv7-*` or `aarch64-*` targets: the Pi Zero W's ARMv6 CPU cannot run them.
 
@@ -94,14 +73,14 @@ If the program fails with `Permission denied` on `/dev/i2c-1`, add the user to t
 
 Open `http://<hostname>.local:8080` on any device on the same network. The dashboard shows the current readings, whether they are live, and charts of the last 24 hours. It updates every two seconds. It has no login, so don't expose port 8080 to the internet.
 
-Every minute, a reading is appended to `air-monitor.csv` in the program's working directory (`~/air-monitor.csv` when started as above). The file grows by about 45 KB per day (about 16 MB per year):
+Every minute, a reading is appended to `air-monitor.csv` in the program's working directory (`~/air-monitor.csv` when started as above). The file grows by about 50 KB per day (about 19 MB per year):
 
 ```csv
-time,temperature_c,humidity_percent
-2025-06-15T15:05:40Z,21.5,45.0
+time,co2_ppm,temperature_c,humidity_percent
+2025-06-15T15:05:40Z,812,21.5,45.0
 ```
 
-Times are in UTC. Download the file with the dashboard's **Download the CSV log** link or `scp <username>@<hostname>.local:~/air-monitor.csv .`. After a restart, the charts are reloaded from this file. Minutes without a valid DHT11 reading are skipped and appear as gaps in the charts. The Pi has no real-time clock, so timestamps are correct once it has synced its time over the network.
+Times are in UTC. Download the file with the dashboard's **Download the CSV log** link or `scp <username>@<hostname>.local:~/air-monitor.csv .`. After a restart, the charts are reloaded from this file. Minutes without a valid SCD41 reading are skipped and appear as gaps in the charts. If the existing file has other columns, such as a log from the DHT11 version, it is renamed at startup (for example to `air-monitor.2025-06-15T150540Z.csv`) and a new log is started. The Pi has no real-time clock, so timestamps are correct once it has synced its time over the network.
 
 Optional environment variables:
 
@@ -142,10 +121,17 @@ To deploy a new build, run `ssh <username>@<hostname>.local sudo systemctl stop 
 
 `cargo test` runs the Rust tests on the Mac.
 
+## Reading the CO2 values
+
+Outdoor air has about 420 ppm CO2. Indoors, CO2 rises with the number of people and falls when you air the room; above about 1000 ppm it is time to open a window.
+
+The SCD41 calibrates itself automatically. It assumes that the lowest value it sees over about a week is fresh outdoor air, so air the room thoroughly at least once a week, and expect less accurate values during the first week. The program doesn't set the altitude, so CO2 reads slightly low well above sea level.
+
 ## Troubleshooting
 
-- Individual DHT11 reads often fail with `Connection timed out` (os error 110) or `Input/output error` (os error 5). Its microsecond-scale pulses are easy to miss on the single-core Pi Zero, so this is normal. The program keeps the last good reading on screen and retries every two seconds.
-- `DHT11 - retrying...`: there has been no valid reading for 10 seconds, so the error is also logged over SSH. Check the overlay, DATA on physical pin 7, and the pull-up resistor. `dmesg | grep dht11` shows the driver's details. The DHT11 does not appear in `i2cdetect`.
+- `no SCD41 responded at 0x62`: the program stops at startup. Run `i2cdetect -y 1`; `62` must appear next to `3c`. If it doesn't, power off the Pi and check the SCD41's wires: VCC on pin 17, GND on pin 9, SDA on pin 3, SCL on pin 5.
+- The display shows dashes and SSH shows `SCD41: no valid reading in the last 15s`: the sensor stopped answering, usually because of a loose wire. The program keeps the last reading for 15 seconds, then shows dashes and keeps retrying. If the sensor lost power, it comes back without measuring; the program restarts it and logs `restarted its periodic measurement`.
+- The temperature reads a few degrees higher than a reference thermometer: the sensor is warmed by the Pi or the OLED. Move it away from them.
 - The dashboard says the frontend was not built: run `npm --prefix web ci && npm --prefix web run build`, then build and copy the binary again. Cargo also prints this warning during the build.
 - `Address already in use`: another copy of the program, such as the service, is already running. Stop it, or set `AIR_MONITOR_ADDR` to another port.
 - The dashboard shows **Pi unreachable**: the program isn't running or the network is down. The last values stay visible but dimmed.
