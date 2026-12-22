@@ -73,10 +73,10 @@ If the program fails with `Permission denied` on `/dev/i2c-1`, add the user to t
 
 Open `http://<hostname>.local:8080` on any device on the same network. The dashboard shows the current readings, whether they are live, and charts of the last 24 hours (drawn with [TanStack Charts](https://tanstack.com/charts)). Hover over a chart, or focus it and use the arrow keys, to see the exact values at that minute in all three charts. It updates every two seconds. It has no login, so don't expose port 8080 to the internet.
 
-The charts shade contextual reference ranges. The CO₂ guideline is a 24-hour average, not an acute safety alarm; the temperature sleep association is from an observational study of older adults, while WHO's 18 °C recommendation is a cold-season minimum for general indoor temperatures. The humidity target concerns indoor moisture and mold, not a proven sleep-quality range. These references are not individualized medical advice:
+The charts shade contextual reference ranges, chosen for sleep quality rather than for regulatory limits. The CO₂ and temperature bands come from a bedroom study that measured sleep efficiency against bedroom conditions (Basner et al. 2023, *Sleep Health*: 62 adults, 14 nights, wrist actigraphy): sleep efficiency was best at ≤ 780 ppm CO₂ and fell with higher CO₂; temperature above ~25 °C was associated with lower sleep efficiency. The 18 °C lower bound is the WHO cold-season minimum. The humidity target concerns indoor moisture and mold, not a proven sleep-quality range. These references are not individualized medical advice:
 
-- [Health Canada residential CO₂ guideline](https://www.canada.ca/en/health-canada/services/publications/healthy-living/residential-indoor-air-quality-guidelines-carbon-dioxide.html)
-- [Nighttime temperature and sleep in older adults](https://pubmed.ncbi.nlm.nih.gov/37474050/) and [WHO Housing and health guidelines](https://www.who.int/publications/i/item/9789241550376)
+- [Bedroom environment and sleep (Basner et al. 2023)](https://pubmed.ncbi.nlm.nih.gov/37076419/)
+- [WHO Housing and health guidelines](https://www.who.int/publications/i/item/9789241550376)
 - [US EPA indoor humidity guidance](https://www.epa.gov/mold/interactive-mold-house-tour)
 
 Every minute, a reading is appended to `air-monitor.csv` in the program's working directory (`~/air-monitor.csv` when started as above). The file grows by about 50 KB per day (about 19 MB per year):
@@ -129,7 +129,7 @@ To deploy a new build, run `ssh <username>@<hostname>.local sudo systemctl stop 
 
 ## Reading the CO2 values
 
-Outdoor air has about 420 ppm CO2. Indoors, CO2 rises with the number of people and falls when you air the room; above about 1000 ppm it is time to open a window.
+Outdoor air has about 420 ppm CO2. Indoors, CO2 rises with the number of people and falls when you air the room; for sleep, the best sleep efficiency was measured at ≤ 780 ppm, and above about 1000 ppm it is time to open a window.
 
 The SCD41 calibrates itself automatically. It assumes that the lowest value it sees over about a week is fresh outdoor air, so air the room thoroughly at least once a week, and expect less accurate values during the first week. The program doesn't set the altitude, so CO2 reads slightly low well above sea level.
 
