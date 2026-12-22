@@ -5,6 +5,8 @@
   --text: #1d2330;
   --muted: #687284;
   --grid: #e4e7ec;
+  --reference-band: rgb(47 158 68 / 0.12);
+  --reference-line: #2f9e44;
   --co2: #7048e8;
   --temperature: #e8590c;
   --humidity: #1c7ed6;
@@ -22,6 +24,8 @@
     --text: #e7eaf0;
     --muted: #8d97a7;
     --grid: #2a313b;
+    --reference-band: rgb(105 219 124 / 0.16);
+    --reference-line: #69db7c;
     --co2: #9775fa;
     --temperature: #ff922b;
     --humidity: #4dabf7;
@@ -158,6 +162,28 @@ footer {
   --ts-chart-tooltip-border-radius: 10px;
   --ts-chart-tooltip-shadow: 0 6px 20px rgb(0 0 0 / 0.15);
   font-variant-numeric: tabular-nums;
+}
+
+.chart-reference {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 0.5rem;
+  margin: 0.35rem 0 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.reference-swatch {
+  width: 0.75rem;
+  height: 0.6rem;
+  border-radius: 2px;
+  background: var(--reference-band);
+}
+
+.reference-line {
+  width: 0.75rem;
+  border-top: 1px dashed var(--reference-line);
 }
 
 footer {

@@ -73,6 +73,12 @@ If the program fails with `Permission denied` on `/dev/i2c-1`, add the user to t
 
 Open `http://<hostname>.local:8080` on any device on the same network. The dashboard shows the current readings, whether they are live, and charts of the last 24 hours (drawn with [TanStack Charts](https://tanstack.com/charts)). Hover over a chart, or focus it and use the arrow keys, to see the exact values at that minute in all three charts. It updates every two seconds. It has no login, so don't expose port 8080 to the internet.
 
+The charts shade contextual reference ranges. The CO₂ guideline is a 24-hour average, not an acute safety alarm; the temperature sleep association is from an observational study of older adults, while WHO's 18 °C recommendation is a cold-season minimum for general indoor temperatures. The humidity target concerns indoor moisture and mold, not a proven sleep-quality range. These references are not individualized medical advice:
+
+- [Health Canada residential CO₂ guideline](https://www.canada.ca/en/health-canada/services/publications/healthy-living/residential-indoor-air-quality-guidelines-carbon-dioxide.html)
+- [Nighttime temperature and sleep in older adults](https://pubmed.ncbi.nlm.nih.gov/37474050/) and [WHO Housing and health guidelines](https://www.who.int/publications/i/item/9789241550376)
+- [US EPA indoor humidity guidance](https://www.epa.gov/mold/interactive-mold-house-tour)
+
 Every minute, a reading is appended to `air-monitor.csv` in the program's working directory (`~/air-monitor.csv` when started as above). The file grows by about 50 KB per day (about 19 MB per year):
 
 ```csv

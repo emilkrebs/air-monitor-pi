@@ -1,4 +1,4 @@
-import { areaY, defineChart, lineY } from '@tanstack/charts'
+import { areaY, defineChart, lineY, ruleY } from '@tanstack/charts'
 import { crosshair } from '@tanstack/charts/crosshair'
 import { createChartCursor, cursorHost } from '@tanstack/charts/cursor'
 import { dot } from '@tanstack/charts/dot'
@@ -18,6 +18,13 @@ type Metric = {
   unit: string
   pick: (sample: Sample) => number
   digits: number
+  reference: {
+    min?: number
+    max: number
+    limit: number
+    note: string
+    sources: { label: string; url: string }[]
+  }
   // The y-axis starts and ends on multiples of this.
   step: number
   // Smallest y-axis span, so sensor noise doesn't look like big swings.
@@ -25,9 +32,56 @@ type Metric = {
 }
 
 const METRICS: Metric[] = [
-  { key: 'co2', label: 'CO₂', unit: 'ppm', pick: (s) => s.co2_ppm, digits: 0, step: 100, minSpan: 200 },
-  { key: 'temperature', label: 'Temperature', unit: '°C', pick: (s) => s.temperature_c, digits: 1, step: 1, minSpan: 2 },
-  { key: 'humidity', label: 'Humidity', unit: '%', pick: (s) => s.humidity_percent, digits: 1, step: 1, minSpan: 6 },
+  {
+    key: 'co2',
+    label: 'CO₂',
+    unit: 'ppm',
+    pick: (s) => s.co2_ppm,
+    digits: 0,
+    reference: {
+      max: 1000,
+      limit: 1000,
+      note: '≤ 1,000 ppm (24 h average guideline)',
+      sources: [{ label: 'Health Canada', url: 'https://www.canada.ca/en/health-canada/services/publications/healthy-living/residential-indoor-air-quality-guidelines-carbon-dioxide.html' }],
+    },
+    step: 100,
+    minSpan: 200,
+  },
+  {
+    key: 'temperature',
+    label: 'Temperature',
+    unit: '°C',
+    pick: (s) => s.temperature_c,
+    digits: 1,
+    reference: {
+      min: 20,
+      max: 25,
+      limit: 18,
+      note: '20–25 °C sleep association (older adults); 18 °C WHO cold-season minimum',
+      sources: [
+        { label: 'Sleep study', url: 'https://pubmed.ncbi.nlm.nih.gov/37474050/' },
+        { label: 'WHO', url: 'https://www.who.int/publications/i/item/9789241550376' },
+      ],
+    },
+    step: 1,
+    minSpan: 2,
+  },
+  {
+    key: 'humidity',
+    label: 'Humidity',
+    unit: '%',
+    pick: (s) => s.humidity_percent,
+    digits: 1,
+    reference: {
+      min: 30,
+      max: 50,
+      limit: 60,
+      note: '30–50% indoor target; keep below 60% to reduce mold risk',
+      sources: [{ label: 'EPA', url: 'https://www.epa.gov/mold/interactive-mold-house-tour' }],
+    },
+    step: 1,
+    minSpan: 6,
+  },
 ]
 
 function usePoll<T>(url: string, everyMs: number) {
@@ -167,8 +221,14 @@ function chartFor(metric: Metric, { now_ms, window_ms, interval_ms, samples }: H
   const max = Math.max(...values)
   const pad = Math.max((max - min) * 0.15, (metric.minSpan - (max - min)) / 2, 0)
   const { step } = metric
-  const lo = Math.floor((min - pad) / step) * step
-  const hi = Math.max(Math.ceil((max + pad) / step) * step, lo + step)
+  const dataLo = Math.floor((min - pad) / step) * step
+  const dataHi = Math.ceil((max + pad) / step) * step
+  const lo = Math.min(dataLo, metric.reference.min ?? metric.reference.max, metric.reference.limit)
+  const hi = Math.max(dataHi, lo + step, metric.reference.max, metric.reference.limit)
+  const rangePoints = [
+    { time: new Date(start), low: metric.reference.min ?? lo, high: metric.reference.max },
+    { time: new Date(now_ms), low: metric.reference.min ?? lo, high: metric.reference.max },
+  ]
 
   // A null value breaks the line where samples are missing (sensor failures, program restarts).
   const points: Point[] = []
@@ -185,6 +245,8 @@ function chartFor(metric: Metric, { now_ms, window_ms, interval_ms, samples }: H
     chart: ({ width }) => ({
       marks: [
         decorative(areaY(points, { x: 'time', y1: lo, y2: 'value', fill: 'url(#fill)', fillOpacity: 1 })),
+        decorative(areaY(rangePoints, { x: 'time', y1: 'low', y2: 'high', fill: 'var(--reference-band)', fillOpacity: 1 })),
+        decorative(ruleY([metric.reference.limit], { stroke: 'var(--reference-line)', strokeDasharray: '4 4', strokeWidth: 1 })),
         crosshair<Date, number>({ x: { label: { format: clock } }, y: false }),
         lineY(points, { x: 'time', y: 'value', stroke: 'var(--accent)', strokeWidth: 2 }),
         decorative(dot([last], { x: 'time', y: 'value', r: 3.5, fill: 'var(--accent)' })),
@@ -244,11 +306,21 @@ function HistoryChart({ metric, history }: { metric: Metric; history?: History }
           definition={definition}
           height={220}
           ariaLabel={title}
-          ariaDescription={`${format(Math.min(...values), metric)} to ${format(Math.max(...values), metric)}`}
+          ariaDescription={`${metric.reference.note}. ${format(Math.min(...values), metric)} to ${format(Math.max(...values), metric)}`}
         />
       ) : (
         <p class="empty">{history ? 'No samples logged yet. One is written every minute.' : 'Loading…'}</p>
       )}
+      <p class="chart-reference">
+        <span class="reference-swatch" aria-hidden="true" />
+        <span class="reference-line" aria-hidden="true" />
+        <span>{metric.reference.note}</span>
+        {metric.reference.sources.map((source) => (
+          <a href={source.url} target="_blank" rel="noreferrer">
+            {source.label}
+          </a>
+        ))}
+      </p>
     </section>
   )
 }
