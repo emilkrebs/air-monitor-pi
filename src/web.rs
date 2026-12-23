@@ -17,6 +17,8 @@ use tiny_http::{Header, Method, Response, ResponseBox, Server};
 include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
 const WORKERS: usize = 4;
+const DEFAULT_MAX_POINTS: usize = 2000;
+const MAX_MAX_POINTS: usize = 20_000;
 
 #[derive(Default)]
 pub struct Dashboard {
@@ -62,30 +64,7 @@ pub fn route(method: &Method, url: &str, dashboard: &Mutex<Dashboard>, log: &Pat
                 "stale": age.is_none_or(|age| age >= STALE_AFTER),
             }))
         }
-        "/api/history" => {
-            let now_ms = history::unix_ms(SystemTime::now());
-            let window_ms = history::WINDOW.as_millis() as u64;
-            let cutoff_ms = now_ms.saturating_sub(window_ms);
-            let dashboard = lock(dashboard);
-            let samples: Vec<Sample> = dashboard
-                .history
-                .since(cutoff_ms)
-                .copied()
-                .collect();
-            let events: Vec<Event> = dashboard
-                .events
-                .iter()
-                .filter(|event| event.time_ms >= cutoff_ms)
-                .copied()
-                .collect();
-            json_response(json!({
-                "now_ms": now_ms,
-                "window_ms": window_ms,
-                "interval_ms": crate::LOG_EVERY.as_millis() as u64,
-                "samples": samples,
-                "events": events,
-            }))
-        }
+        "/api/history" => history_json(dashboard, url),
         "/readings.csv" => match File::open(log) {
             Ok(file) => csv_file(file, "air-monitor.csv"),
             Err(e) if e.kind() == io::ErrorKind::NotFound => text(404, "no readings logged yet"),
@@ -116,6 +95,117 @@ pub fn route(method: &Method, url: &str, dashboard: &Mutex<Dashboard>, log: &Pat
 
 fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name, value).expect("valid header")
+}
+
+fn query_param<'a>(url: &'a str, name: &str) -> Option<&'a str> {
+    let query = url.split_once('?')?.1;
+    query
+        .split('#')
+        .next()?
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| value)
+}
+
+/// Samples for `?from=<ms>&to=<ms>` of the whole log, defaulting to the last 24 h. Long ranges
+/// are averaged into equal time buckets so a phone never receives more than `max_points` of them.
+fn history_json(dashboard: &Mutex<Dashboard>, url: &str) -> ResponseBox {
+    let now_ms = history::unix_ms(SystemTime::now());
+    let interval_ms = crate::LOG_EVERY.as_millis() as u64;
+    let raw_to = query_param(url, "to")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(now_ms);
+    let raw_from = query_param(url, "from")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or_else(|| raw_to.saturating_sub(history::WINDOW.as_millis() as u64));
+    if raw_from > raw_to {
+        return text(400, "from must not be after to");
+    }
+    let max_points = query_param(url, "max_points")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_POINTS)
+        .clamp(100, MAX_MAX_POINTS);
+
+    let dashboard = lock(dashboard);
+    let first_ms = dashboard.history.first().map_or(now_ms, |s| s.time_ms);
+    let last_ms = dashboard.history.last().map_or(now_ms, |s| s.time_ms);
+    // Never outside there is data: the client uses the returned range to tell whether the
+    // samples it got cover the timeframe it is drawing.
+    let to_ms = raw_to.min(now_ms);
+    let from_ms = raw_from.max(first_ms).min(to_ms);
+    let in_range: Vec<Sample> = dashboard.history.range(from_ms, to_ms).copied().collect();
+    // A bucket is a multiple of the log interval, aligned to the epoch so panning keeps the same
+    // bucket edges. Enough buckets for the sample count and for the requested span.
+    let by_count = in_range.len().div_ceil(max_points).max(1);
+    let by_span = (to_ms - from_ms).div_ceil(interval_ms * max_points as u64).max(1) as usize;
+    let bucket = by_count.max(by_span);
+    let step_ms = interval_ms * bucket as u64;
+    let samples = if bucket == 1 {
+        in_range
+    } else {
+        average_into_buckets(&in_range, step_ms)
+    };
+    let events: Vec<Event> = dashboard
+        .events
+        .iter()
+        .filter(|event| event.time_ms >= from_ms && event.time_ms <= to_ms)
+        .copied()
+        .collect();
+    json_response(json!({
+        "now_ms": now_ms,
+        "first_ms": first_ms,
+        "last_ms": last_ms,
+        "interval_ms": interval_ms,
+        "step_ms": step_ms,
+        "total": dashboard.history.len(),
+        "from_ms": from_ms,
+        "to_ms": to_ms,
+        "samples": samples,
+        "events": events,
+    }))
+}
+
+/// Averages the samples whose timestamps fall in the same `step_ms`-wide bucket (epoch-aligned).
+/// A bucket is placed at the mean time of its samples, so it never lands outside the data.
+fn average_into_buckets(samples: &[Sample], step_ms: u64) -> Vec<Sample> {
+    struct Bucket {
+        id: u64,
+        co2: u64,
+        t: f64,
+        h: f64,
+        time: u64,
+        n: u64,
+    }
+    impl Bucket {
+        fn finish(self, out: &mut Vec<Sample>) {
+            let n = self.n as f64;
+            out.push(Sample {
+                time_ms: (self.time as f64 / n).round() as u64,
+                co2_ppm: (self.co2 as f64 / n).round() as u16,
+                temperature_c: (self.t / n * 10.0).round() / 10.0,
+                humidity_percent: (self.h / n * 10.0).round() / 10.0,
+            });
+        }
+    }
+    let mut out = Vec::new();
+    let mut bucket: Option<Bucket> = None;
+    for sample in samples {
+        let id = sample.time_ms / step_ms;
+        if bucket.as_ref().is_some_and(|b| b.id != id) {
+            bucket.take().expect("checked above").finish(&mut out);
+        }
+        let b = bucket.get_or_insert(Bucket { id, co2: 0, t: 0.0, h: 0.0, time: 0, n: 0 });
+        b.co2 += sample.co2_ppm as u64;
+        b.t += sample.temperature_c;
+        b.h += sample.humidity_percent;
+        b.time += sample.time_ms;
+        b.n += 1;
+    }
+    if let Some(b) = bucket {
+        b.finish(&mut out);
+    }
+    out
 }
 
 fn csv_file(file: File, filename: &str) -> ResponseBox {
@@ -244,6 +334,78 @@ mod tests {
         assert_eq!(
             history["events"],
             json!([{"time_ms": now_ms - 60_000, "kind": "restart"}])
+        );
+    }
+
+    #[test]
+    fn history_returns_any_range_and_averages_long_ones() {
+        let dashboard = Mutex::new(Dashboard::default());
+        let minute = 60_000u64;
+        let now_ms = history::unix_ms(SystemTime::now());
+        // 300 one-minute samples; a three-minute bucket holds exactly three each.
+        let bucket_ms = 3 * minute;
+        let base = (now_ms - 300 * minute) / bucket_ms * bucket_ms;
+        let sample = |i: u64| Sample {
+            time_ms: base + i * minute,
+            co2_ppm: (400 + i) as u16,
+            temperature_c: 20.0,
+            humidity_percent: 50.0,
+        };
+        {
+            let mut dashboard = lock(&dashboard);
+            for i in 0..300 {
+                dashboard.history.push(sample(i));
+            }
+            dashboard.events.push(Event {
+                time_ms: base + 105 * minute,
+                kind: history::EventKind::Boot,
+            });
+        }
+        let h = json(
+            &format!("/api/history?from={}&to={}", base + 100 * minute, base + 110 * minute),
+            &dashboard,
+        );
+        assert_eq!(h["samples"].as_array().unwrap().len(), 11);
+        assert_eq!(h["samples"][0], json!(sample(100)));
+        assert_eq!(h["step_ms"], minute);
+        assert_eq!(h["total"], 300);
+        assert_eq!(h["first_ms"], base);
+        assert_eq!(h["events"], json!([{"time_ms": base + 105 * minute, "kind": "boot"}]));
+
+        // 300 samples with at most 100 points → three minutes per point, averaged.
+        let h = json(
+            &format!(
+                "/api/history?from={base}&to={}&max_points=100",
+                base + 300 * minute
+            ),
+            &dashboard,
+        );
+        assert_eq!(h["samples"].as_array().unwrap().len(), 100);
+        assert_eq!(h["step_ms"], bucket_ms);
+        assert_eq!(
+            h["samples"][0],
+            json!(Sample {
+                time_ms: base + minute,
+                co2_ppm: 401,
+                temperature_c: 20.0,
+                humidity_percent: 50.0,
+            })
+        );
+        assert_eq!(h["samples"][99]["co2_ppm"], 698);
+
+        // A range wider than the log is clamped to it instead of collapsing into one bucket.
+        let h = json(
+            "/api/history?from=0&to=9999999999999&max_points=100",
+            &dashboard,
+        );
+        assert_eq!(h["from_ms"], base);
+        let points = h["samples"].as_array().unwrap();
+        assert!((75..=100).contains(&points.len()), "{} points", points.len());
+        assert_eq!(h["step_ms"].as_u64().unwrap() % minute, 0);
+
+        assert_eq!(
+            get("/api/history?from=100&to=50", &dashboard, Path::new("unused.csv")).0,
+            400
         );
     }
 

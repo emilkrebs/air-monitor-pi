@@ -12,7 +12,19 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 type Sample = { time_ms: number; co2_ppm: number; temperature_c: number; humidity_percent: number }
 type Latest = { sample: Sample | null; age_seconds: number | null; stale: boolean }
 type StartEvent = { time_ms: number; kind: 'restart' | 'boot' }
-type History = { now_ms: number; window_ms: number; interval_ms: number; samples: Sample[]; events: StartEvent[] }
+type History = {
+  now_ms: number
+  first_ms: number
+  last_ms: number
+  interval_ms: number
+  // Spacing of the returned samples: the log interval, or wider when the server averaged them.
+  step_ms: number
+  total: number
+  from_ms: number
+  to_ms: number
+  samples: Sample[]
+  events: StartEvent[]
+}
 type Metric = {
   key: string
   label: string
@@ -132,7 +144,10 @@ function format(value: number, metric: Metric) {
 
 export function App() {
   const latest = usePoll<Latest>('/api/latest', 2000)
-  const history = usePoll<History>('/api/history', 60_000)
+  // The last 24 h, for the current-value cards; the charts fetch their own timeframe.
+  const summary = usePoll<History>('/api/history', 60_000)
+  const [selection, select] = useState<Selection>()
+  const view = useTimeframe(summary.data, selection, select)
   const sample = latest.data?.sample ?? null
   const live = !latest.failed && !!sample && !latest.data?.stale
 
@@ -162,17 +177,17 @@ export function App() {
       </header>
       <section class="cards">
         {METRICS.map((metric) => (
-          <Card key={metric.key} metric={metric} sample={sample} live={live} history={history.data} />
+          <Card key={metric.key} metric={metric} sample={sample} live={live} history={summary.data} />
         ))}
       </section>
-      <HistoryCharts history={history.data} />
-      {history.data && <Events history={history.data} />}
+      <HistoryCharts view={view} />
+      {view && <Events view={view} />}
       <footer>
         <a href="/readings.csv">Download the CSV log</a>
         {' · '}
         <a href="/events.csv">Restart log</a>
-        {history.data &&
-          ` · ${history.data.samples.length} samples in the last 24 h, one every ${history.data.interval_ms / 60_000} min`}
+        {summary.data &&
+          ` · ${summary.data.total} samples since ${stamp(summary.data.first_ms)}, one every ${summary.data.interval_ms / 60_000} min`}
       </footer>
     </div>
   )
@@ -206,7 +221,9 @@ function clock(time: Date) {
 }
 
 function stamp(time: Date | number) {
-  return new Date(time).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })
+  return new Date(time).toLocaleString([], {
+    weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+  })
 }
 
 // Coarser than `ago`: hours keep their minutes so a long gap stays readable.
@@ -228,70 +245,130 @@ function hourTicks(start: number, end: number, every: number) {
   return ticks
 }
 
+// Local midnights divisible by a day step, so a multi-day view stays readable.
+function dayTicks(start: number, end: number, width: number) {
+  const days: Date[] = []
+  const tick = new Date(start)
+  tick.setHours(0, 0, 0, 0)
+  tick.setDate(tick.getDate() + 1)
+  for (; tick.getTime() <= end; tick.setDate(tick.getDate() + 1)) days.push(new Date(tick))
+  const every = Math.max(1, Math.ceil(days.length / (width < 560 ? 4 : 8)))
+  return days.filter((_, i) => i % every === 0)
+}
+
+function tickLabel(time: Date, spanMs: number) {
+  if (spanMs < DAY_MS) return clock(time)
+  const day = time.toLocaleDateString([], { month: 'short', day: 'numeric' })
+  return spanMs < 2 * DAY_MS ? `${day} ${clock(time)}` : day
+}
+
+const DAY_MS = 24 * 3_600_000
+const MAX_POINTS = 2000
+
 type Selection = { duration: number; end?: number }
 
-function timeframe(history: History, selection: Selection | undefined, select: (next?: Selection) => void) {
-  const { now_ms, window_ms, interval_ms } = history
-  const earliest = now_ms - window_ms
-  const minimum = Math.min(window_ms, 10 * interval_ms)
-  const duration = Math.min(selection?.duration ?? window_ms, window_ms)
-  // Follow new samples at the live edge, but keep a historical view fixed until it expires.
-  const end = Math.max(earliest + duration, Math.min(selection?.end ?? now_ms, now_ms))
+// Fetches the selected timeframe from the server, which averages it down to at most MAX_POINTS
+// samples, so any range of the log can be shown without ever downloading the whole file.
+function useTimeframe(summary: History | undefined, selection: Selection | undefined, select: (next?: Selection) => void) {
+  const [loaded, setLoaded] = useState<History>()
+  const known = summary !== undefined
+  const now_ms = summary?.now_ms ?? 0
+  const first_ms = summary?.first_ms ?? 0
+  const interval_ms = summary?.interval_ms ?? 60_000
+  const span = known ? Math.max(now_ms - first_ms, interval_ms) : DAY_MS
+  const minimum = 10 * interval_ms
+  const duration = known ? Math.min(Math.max(selection?.duration ?? DAY_MS, minimum), span) : DAY_MS
+  // Follow new samples at the live edge; a historical view stays where it was put.
+  const live = selection?.end === undefined
+  const end = known
+    ? live
+      ? now_ms
+      : Math.max(first_ms + duration, Math.min(selection.end ?? now_ms, now_ms))
+    : 0
   const start = end - duration
-  const inView = ({ time_ms }: Sample | StartEvent) => time_ms >= start && time_ms <= end
+
+  useEffect(() => {
+    if (!known) return
+    const controller = new AbortController()
+    // Debounced: dragging across a chart must not send a request per pointer move.
+    const timer = window.setTimeout(async () => {
+      const url = `/api/history?from=${Math.round(start)}&to=${Math.round(end)}&max_points=${MAX_POINTS}`
+      try {
+        const response = await fetch(url, { signal: controller.signal })
+        if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`)
+        setLoaded((await response.json()) as History)
+      } catch {
+        // Keep the samples already drawn; the next change or poll tries again.
+      }
+    }, 120)
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [known, start, end])
+
+  if (!known || !loaded) return undefined
+  const samples = loaded.samples.filter((s) => s.time_ms >= start && s.time_ms <= end)
+  const events = loaded.events.filter((e) => e.time_ms >= start && e.time_ms <= end)
+  const step_ms = loaded.step_ms
 
   function move(nextEnd: number, nextDuration = duration) {
-    const bounded = Math.max(earliest + nextDuration, Math.round(nextEnd))
-    select({ duration: nextDuration, end: bounded >= now_ms ? undefined : bounded })
+    const kept = Math.min(Math.max(Math.round(nextDuration), minimum), span)
+    const bounded = Math.max(first_ms + kept, Math.min(Math.round(nextEnd), now_ms))
+    select({ duration: kept, end: bounded >= now_ms - 1 ? undefined : bounded })
   }
 
-  function zoom(factor: number, anchor = end === now_ms ? 1 : 0.5) {
-    const next = Math.max(minimum, Math.min(window_ms, Math.round(duration * factor)))
+  function zoom(factor: number, anchor = live ? 1 : 0.5) {
+    const next = Math.min(span, Math.max(minimum, Math.round(duration * factor)))
     move(end + (next - duration) * (1 - anchor), next)
   }
 
+  const showingDay = live && Math.abs(duration - DAY_MS) < 1
   return {
-    start, end, duration, interval_ms, move, zoom,
-    samples: history.samples.filter(inView),
-    events: history.events.filter(inView),
-    full: duration === window_ms,
+    start, end, duration, interval_ms, step_ms, samples, events, move, zoom,
+    reset: () => select(undefined),
+    showAll: () => select({ duration: span }),
+    // The fetched data does not cover the visible range yet (first load, after panning or zooming).
+    pending: loaded.from_ms > start + 1 || loaded.to_ms < end - 1,
+    averaged: step_ms > interval_ms,
+    full: duration >= span,
     canZoomIn: duration > minimum,
-    canGoEarlier: start > earliest,
-    canGoLater: end < now_ms,
-    label: duration === window_ms ? 'last 24 h' : `${stamp(start)} – ${stamp(end)}`,
+    canGoEarlier: start > first_ms + 1,
+    canGoLater: end < now_ms - 1,
+    isLast24h: showingDay,
+    label: duration >= span ? 'all data' : showingDay ? 'last 24 h' : `${stamp(start)} – ${stamp(end)}`,
   }
 }
 
-type Timeframe = ReturnType<typeof timeframe>
+type Timeframe = NonNullable<ReturnType<typeof useTimeframe>>
 
-function HistoryCharts({ history }: { history?: History }) {
-  const [selection, select] = useState<Selection>()
-  const view = useMemo(
-    () => history?.samples.length ? timeframe(history, selection, select) : undefined,
-    [history, selection],
-  )
+function HistoryCharts({ view }: { view?: Timeframe }) {
   return (
     <>
       {view && (
         <div class="timeframe" role="group" aria-label="Chart timeframe">
-          <span>Drag to pan · Ctrl/⌘ + scroll to zoom</span>
+          <span>
+            Drag to pan · Ctrl/⌘ + scroll to zoom
+            {view.averaged && ` · averaged over ${Math.round(view.step_ms / 60_000)} min, zoom in for raw readings`}
+          </span>
           <div class="time-controls">
             <button disabled={!view.canGoEarlier} onClick={() => view.move(view.end - view.duration / 2)} aria-label="Pan earlier">←</button>
             <button disabled={!view.canGoLater} onClick={() => view.move(view.end + view.duration / 2)} aria-label="Pan later">→</button>
             <button disabled={view.full} onClick={() => view.zoom(2)} aria-label="Zoom out">−</button>
             <button disabled={!view.canZoomIn} onClick={() => view.zoom(0.5)} aria-label="Zoom in">+</button>
-            <button disabled={view.full} onClick={() => select(undefined)}>Reset 24 h</button>
+            <button disabled={view.isLast24h} onClick={view.reset}>24 h</button>
+            <button disabled={view.full} onClick={view.showAll}>All</button>
           </div>
         </div>
       )}
       {METRICS.map((metric) => (
-        <HistoryChart key={metric.key} metric={metric} view={view} loading={!history} />
+        <HistoryChart key={metric.key} metric={metric} view={view} loading={!view} />
       ))}
     </>
   )
 }
 
-function chartFor(metric: Metric, { start, end, interval_ms, samples, events }: Timeframe) {
+function chartFor(metric: Metric, { start, end, step_ms, samples, events }: Timeframe) {
   const values = samples.map(metric.pick)
   const min = values.length ? Math.min(...values) : metric.reference.max
   const max = values.length ? Math.max(...values) : metric.reference.max
@@ -310,8 +387,8 @@ function chartFor(metric: Metric, { start, end, interval_ms, samples, events }: 
   const points: Point[] = []
   samples.forEach((s, i) => {
     const previous = samples[i - 1]
-    if (previous && s.time_ms - previous.time_ms > interval_ms * 2.5) {
-      points.push({ time: new Date(previous.time_ms + interval_ms), value: null })
+    if (previous && s.time_ms - previous.time_ms > step_ms * 2.5) {
+      points.push({ time: new Date(previous.time_ms + step_ms), value: null })
     }
     points.push({ time: new Date(s.time_ms), value: metric.pick(s) })
   })
@@ -336,9 +413,13 @@ function chartFor(metric: Metric, { start, end, interval_ms, samples, events }: 
             line: false,
             ticks: {
               ...(end - start >= 12 * 3_600_000
-                ? { values: hourTicks(start, end, width < 560 ? 6 : 3) }
+                ? {
+                    values: end - start < 2 * DAY_MS
+                      ? hourTicks(start, end, width < 560 ? 6 : 3)
+                      : dayTicks(start, end, width),
+                  }
                 : { count: width < 560 ? 4 : 8 }),
-              format: clock,
+              format: (time: Date) => tickLabel(time, end - start),
               size: 0,
             },
           },
@@ -434,7 +515,7 @@ function HistoryChart({ metric, view, loading }: { metric: Metric; view?: Timefr
             ariaDescription={`${metric.reference.note}. ${description}`}
             onRender={({ scene }) => { plot.current = scene.chart }}
           />
-          {!values.length && <p class="empty">{description}</p>}
+          {!values.length && <p class="empty">{view.pending ? 'Loading…' : description}</p>}
         </div>
       ) : (
         <p class="empty">{loading ? 'Loading…' : 'No samples logged yet. One is written every minute.'}</p>
@@ -453,11 +534,11 @@ function HistoryChart({ metric, view, loading }: { metric: Metric; view?: Timefr
   )
 }
 
-function Events({ history }: { history: History }) {
-  const { events, samples, interval_ms } = history
+function Events({ view }: { view: Timeframe }) {
+  const { events, samples, step_ms, label } = view
   return (
     <section class="events">
-      <h2>Restarts &amp; power cycles · last 24 h</h2>
+      <h2>Restarts &amp; power cycles · {label}</h2>
       {events.length ? (
         <ul>
           {events.map((event) => {
@@ -468,20 +549,20 @@ function Events({ history }: { history: History }) {
               <li key={`${event.time_ms}-${event.kind}`}>
                 <strong>{event.kind === 'boot' ? 'Boot' : 'Restart'}</strong>
                 <span class="event-time">{stamp(event.time_ms)}</span>
-                {before && gap > interval_ms * 2.5 && (
+                {before && gap > step_ms * 2.5 && (
                   <span class="event-gap">
                     last reading {stamp(before.time_ms)} · no data {span(gap / 1000)}
                   </span>
                 )}
                 {!before && event.kind === 'boot' && (
-                  <span class="event-gap">no earlier reading in the last 24 h</span>
+                  <span class="event-gap">no earlier reading in this timeframe</span>
                 )}
               </li>
             )
           })}
         </ul>
       ) : (
-        <p class="empty">None in the last 24 h.</p>
+        <p class="empty">None in this timeframe.</p>
       )}
       <p class="event-note">Dashed vertical lines on the charts mark these times.</p>
     </section>

@@ -3,16 +3,15 @@ use serde::Serialize;
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+/// The range `/api/history` returns when the client doesn't ask for a specific one.
 pub const WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 const HEADER: &str = "time,co2_ppm,temperature_c,humidity_percent";
 const EVENTS_HEADER: &str = "time,event";
-// 24 h of one-minute lines is ~45 KB; only read the end of a long-running log.
-const TAIL_BYTES: u64 = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Sample {
@@ -138,37 +137,38 @@ pub fn append_event(path: &Path, event: Event) -> io::Result<()> {
     file.write_all(text.as_bytes())
 }
 
-/// Logged start events newer than `now - WINDOW`, oldest first.
-pub fn load_events(path: &Path, now: SystemTime) -> io::Result<Vec<Event>> {
+/// Every logged start event, oldest first.
+pub fn load_events(path: &Path) -> io::Result<Vec<Event>> {
     let text = match fs::read_to_string(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         result => result?,
     };
-    let cutoff = unix_ms(now).saturating_sub(WINDOW.as_millis() as u64);
-    Ok(text
-        .lines()
-        .filter_map(Event::from_csv)
-        .filter(|event| event.time_ms >= cutoff)
-        .collect())
+    Ok(text.lines().filter_map(Event::from_csv).collect())
 }
 
-/// The last 24 h of logged samples, oldest first.
+/// All logged samples, oldest first. Kept in memory forever (1/min is ~16 MB a year), so the
+/// dashboard can show any timeframe; clients ask for a slice instead of the whole thing.
 #[derive(Debug, Default)]
 pub struct History(VecDeque<Sample>);
 
 impl History {
     pub fn push(&mut self, sample: Sample) {
         self.0.push_back(sample);
-        let cutoff = sample.time_ms.saturating_sub(WINDOW.as_millis() as u64);
-        while self.0.front().is_some_and(|oldest| oldest.time_ms < cutoff) {
-            self.0.pop_front();
-        }
     }
 
-    pub fn since(&self, cutoff_ms: u64) -> impl Iterator<Item = &Sample> {
+    /// Samples inside `[from_ms, to_ms]`, oldest first.
+    pub fn range(&self, from_ms: u64, to_ms: u64) -> impl Iterator<Item = &Sample> {
         self.0
             .iter()
-            .filter(move |sample| sample.time_ms >= cutoff_ms)
+            .filter(move |sample| sample.time_ms >= from_ms && sample.time_ms <= to_ms)
+    }
+
+    pub fn first(&self) -> Option<&Sample> {
+        self.0.front()
+    }
+
+    pub fn last(&self) -> Option<&Sample> {
+        self.0.back()
     }
 
     pub fn len(&self) -> usize {
@@ -205,21 +205,16 @@ pub fn archive_if_outdated(path: &Path, now: SystemTime) -> io::Result<Option<Pa
     Ok(Some(archived))
 }
 
-/// Loads samples newer than `now - WINDOW`, skipping unparseable lines (header, cut-off writes).
-pub fn load(path: &Path, now: SystemTime) -> io::Result<History> {
-    let mut file = match File::open(path) {
+/// Loads the whole log, skipping unparseable lines (header, cut-off writes).
+pub fn load(path: &Path) -> io::Result<History> {
+    let file = match File::open(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(History::default()),
         result => result?,
     };
-    let start = file.metadata()?.len().saturating_sub(TAIL_BYTES);
-    file.seek(SeekFrom::Start(start))?;
-    let cutoff = unix_ms(now).saturating_sub(WINDOW.as_millis() as u64);
     let mut history = History::default();
     for line in BufReader::new(file).split(b'\n') {
         let line = line?;
-        if let Some(sample) = std::str::from_utf8(&line).ok().and_then(Sample::from_csv)
-            && sample.time_ms >= cutoff
-        {
+        if let Some(sample) = std::str::from_utf8(&line).ok().and_then(Sample::from_csv) {
             history.push(sample);
         }
     }
@@ -240,11 +235,11 @@ mod tests {
     }
 
     #[test]
-    fn csv_log_round_trips_and_reload_keeps_only_the_last_24_hours() -> io::Result<()> {
+    fn csv_log_round_trips_and_reload_keeps_every_sample() -> io::Result<()> {
         let path = std::env::temp_dir().join(format!("air-monitor-log-{}.csv", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let now_s = 1_750_000_000;
         let day_s = WINDOW.as_secs();
+        let now_s = 1_750_000_000;
         let samples = [
             sample(now_s - day_s - 60, 18.0),
             sample(now_s - day_s, 19.0),
@@ -262,9 +257,9 @@ mod tests {
 
         text += "2025-06-15T15:06:2"; // cut off by a power loss
         std::fs::write(&path, text)?;
-        let history = load(&path, UNIX_EPOCH + Duration::from_secs(now_s))?;
+        let history = load(&path)?;
         std::fs::remove_file(&path)?;
-        assert_eq!(history.since(0).copied().collect::<Vec<_>>(), samples[1..]);
+        assert_eq!(history.range(0, u64::MAX).copied().collect::<Vec<_>>(), samples);
         Ok(())
     }
 
@@ -294,18 +289,20 @@ mod tests {
     }
 
     #[test]
-    fn history_drops_samples_older_than_the_window() {
+    fn history_keeps_samples_older_than_the_default_window_and_slices_ranges() {
         let mut history = History::default();
         history.push(sample(0, 20.0));
         history.push(sample(WINDOW.as_secs(), 21.0));
-        assert_eq!(history.len(), 2);
         history.push(sample(WINDOW.as_secs() + 1, 22.0));
-        assert_eq!(history.len(), 2);
-        assert_eq!(history.since(WINDOW.as_millis() as u64 + 1).count(), 1);
+        assert_eq!(history.len(), 3);
+        assert_eq!(history.first().map(|s| s.time_ms), Some(0));
+        assert_eq!(history.last().map(|s| s.time_ms), Some((WINDOW.as_secs() + 1) * 1000));
+        assert_eq!(history.range(0, WINDOW.as_millis() as u64).count(), 2);
+        assert_eq!(history.range(WINDOW.as_millis() as u64 + 1, u64::MAX).count(), 1);
     }
 
     #[test]
-    fn start_events_round_trip_and_drop_entries_older_than_the_window() -> io::Result<()> {
+    fn start_events_round_trip_from_every_entry() -> io::Result<()> {
         let dir = std::env::temp_dir().join(format!("air-monitor-events-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir)?;
@@ -328,14 +325,14 @@ mod tests {
             append_event(&path, event)?;
         }
         let text = fs::read_to_string(&path)?;
-        let loaded = load_events(&path, UNIX_EPOCH + Duration::from_secs(now_s + 120))?;
+        let loaded = load_events(&path)?;
         fs::remove_dir_all(&dir)?;
         assert_eq!(text.lines().next(), Some(EVENTS_HEADER));
         assert_eq!(
             text.lines().nth(2),
             Some("2025-06-15T15:06:40Z,restart")
         );
-        assert_eq!(loaded, vec![restart, boot]);
+        assert_eq!(loaded, vec![old, restart, boot]);
         Ok(())
     }
 

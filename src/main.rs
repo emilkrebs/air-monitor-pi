@@ -148,31 +148,27 @@ fn run(
             archived.display()
         );
     }
-    let history = history::load(&log, SystemTime::now())
+    let history = history::load(&log)
         .map_err(|e| format!("reading log {}: {e}", log.display()))?;
     let events_log = history::events_path(&log);
     if let Some(uptime) = system_uptime {
         let now = SystemTime::now();
         let event = history::Event {
             time_ms: history::unix_ms(now),
-            kind: history::start_kind(now, history.since(0).last().map(|s| s.time_ms), uptime),
+            kind: history::start_kind(now, history.last().map(|s| s.time_ms), uptime),
         };
         if let Err(e) = history::append_event(&events_log, event) {
             eprintln!("Could not append to {}: {e}", events_log.display());
         }
     }
-    let events = match history::load_events(&events_log, SystemTime::now()) {
+    let events = match history::load_events(&events_log) {
         Ok(events) => events,
         Err(e) => {
             eprintln!("Could not read {}: {e}", events_log.display());
             Vec::new()
         }
     };
-    println!(
-        "Logging to {} ({} samples from the last 24 h loaded)",
-        log.display(),
-        history.len()
-    );
+    println!("Logging to {} ({} samples loaded)", log.display(), history.len());
     let dashboard = Arc::new(Mutex::new(web::Dashboard {
         latest: None,
         history,
