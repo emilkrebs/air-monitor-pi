@@ -10,6 +10,7 @@ use std::{
 
 pub const WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 const HEADER: &str = "time,co2_ppm,temperature_c,humidity_percent";
+const EVENTS_HEADER: &str = "time,event";
 // 24 h of one-minute lines is ~45 KB; only read the end of a long-running log.
 const TAIL_BYTES: u64 = 256 * 1024;
 
@@ -57,6 +58,98 @@ impl Sample {
 pub fn unix_ms(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as u64)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EventKind {
+    /// The program started again while the Pi kept running.
+    Restart,
+    /// The Pi booted: it was off (or rebooting) since before this kernel boot.
+    Boot,
+}
+
+impl EventKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Restart => "restart",
+            Self::Boot => "boot",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "restart" => Some(Self::Restart),
+            "boot" => Some(Self::Boot),
+            _ => None,
+        }
+    }
+}
+
+/// A program start, timestamped when it happened.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct Event {
+    pub time_ms: u64,
+    pub kind: EventKind,
+}
+
+impl Event {
+    fn to_csv(self) -> String {
+        let time = UNIX_EPOCH + Duration::from_millis(self.time_ms);
+        format!(
+            "{},{}\n",
+            humantime::format_rfc3339_seconds(time),
+            self.kind.as_str()
+        )
+    }
+
+    fn from_csv(line: &str) -> Option<Self> {
+        let mut fields = line.trim().split(',');
+        let event = Self {
+            time_ms: unix_ms(humantime::parse_rfc3339(fields.next()?).ok()?),
+            kind: EventKind::parse(fields.next()?)?,
+        };
+        fields.next().is_none().then_some(event)
+    }
+}
+
+/// `air-monitor.csv` → `air-monitor-events.csv`, in the same directory as the readings log.
+pub fn events_path(log: &Path) -> PathBuf {
+    let stem = log.file_stem().unwrap_or_default().to_string_lossy();
+    log.with_file_name(format!("{stem}-events.csv"))
+}
+
+/// A boot means no reading was logged since the kernel booted; otherwise only the program restarted.
+pub fn start_kind(now: SystemTime, last_sample_ms: Option<u64>, uptime: Duration) -> EventKind {
+    let booted_ms = unix_ms(now).saturating_sub(uptime.as_millis() as u64);
+    match last_sample_ms {
+        Some(last) if last >= booted_ms => EventKind::Restart,
+        _ => EventKind::Boot,
+    }
+}
+
+pub fn append_event(path: &Path, event: Event) -> io::Result<()> {
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut text = String::new();
+    if file.metadata()?.len() == 0 {
+        text = format!("{EVENTS_HEADER}\n");
+    }
+    text += &event.to_csv();
+    file.write_all(text.as_bytes())
+}
+
+/// Logged start events newer than `now - WINDOW`, oldest first.
+pub fn load_events(path: &Path, now: SystemTime) -> io::Result<Vec<Event>> {
+    let text = match fs::read_to_string(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        result => result?,
+    };
+    let cutoff = unix_ms(now).saturating_sub(WINDOW.as_millis() as u64);
+    Ok(text
+        .lines()
+        .filter_map(Event::from_csv)
+        .filter(|event| event.time_ms >= cutoff)
+        .collect())
 }
 
 /// The last 24 h of logged samples, oldest first.
@@ -209,5 +302,56 @@ mod tests {
         history.push(sample(WINDOW.as_secs() + 1, 22.0));
         assert_eq!(history.len(), 2);
         assert_eq!(history.since(WINDOW.as_millis() as u64 + 1).count(), 1);
+    }
+
+    #[test]
+    fn start_events_round_trip_and_drop_entries_older_than_the_window() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("air-monitor-events-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir)?;
+        let path = events_path(&dir.join("air-monitor.csv"));
+        assert_eq!(path, dir.join("air-monitor-events.csv"));
+        let now_s = 1_750_000_000;
+        let old = Event {
+            time_ms: (now_s - WINDOW.as_secs() - 120) * 1000,
+            kind: EventKind::Boot,
+        };
+        let restart = Event {
+            time_ms: now_s * 1000,
+            kind: EventKind::Restart,
+        };
+        let boot = Event {
+            time_ms: (now_s + 60) * 1000,
+            kind: EventKind::Boot,
+        };
+        for event in [old, restart, boot] {
+            append_event(&path, event)?;
+        }
+        let text = fs::read_to_string(&path)?;
+        let loaded = load_events(&path, UNIX_EPOCH + Duration::from_secs(now_s + 120))?;
+        fs::remove_dir_all(&dir)?;
+        assert_eq!(text.lines().next(), Some(EVENTS_HEADER));
+        assert_eq!(
+            text.lines().nth(2),
+            Some("2025-06-15T15:06:40Z,restart")
+        );
+        assert_eq!(loaded, vec![restart, boot]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_start_is_a_boot_only_when_no_sample_followed_the_kernel_boot() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_750_000_000);
+        let now_ms = unix_ms(now);
+        let uptime = Duration::from_secs(3600);
+        assert_eq!(
+            start_kind(now, Some(now_ms - 60_000), uptime),
+            EventKind::Restart
+        );
+        assert_eq!(
+            start_kind(now, Some(now_ms - uptime.as_millis() as u64 - 1), uptime),
+            EventKind::Boot
+        );
+        assert_eq!(start_kind(now, None, uptime), EventKind::Boot);
     }
 }

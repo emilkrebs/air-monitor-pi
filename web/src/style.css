@@ -7,6 +7,7 @@
   --grid: #e4e7ec;
   --reference-band: rgb(47 158 68 / 0.12);
   --reference-line: #2f9e44;
+  --event-line: #8a94a6;
   --co2: #7048e8;
   --temperature: #e8590c;
   --humidity: #1c7ed6;
@@ -26,6 +27,7 @@
     --grid: #2a313b;
     --reference-band: rgb(105 219 124 / 0.16);
     --reference-line: #69db7c;
+    --event-line: #98a2b3;
     --co2: #9775fa;
     --temperature: #ff922b;
     --humidity: #4dabf7;
@@ -107,7 +109,8 @@ h2 {
 }
 
 .card,
-.chart {
+.chart,
+.events {
   padding: 1rem 1.25rem;
   border-radius: 14px;
   background: var(--card);
@@ -188,6 +191,40 @@ footer {
 
 footer {
   text-align: center;
+}
+
+.events ul {
+  display: grid;
+  gap: 0.3rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 0.9rem;
+}
+
+.events li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.1rem 0.6rem;
+}
+
+.events strong {
+  font-weight: 600;
+}
+
+.event-time {
+  font-variant-numeric: tabular-nums;
+}
+
+.event-gap,
+.event-note {
+  color: var(--muted);
+}
+
+.event-note {
+  margin: 0.35rem 0 0;
+  font-size: 0.8rem;
 }
 
 a {

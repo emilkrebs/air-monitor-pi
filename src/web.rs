@@ -1,5 +1,5 @@
 use crate::{
-    history::{self, History, Sample},
+    history::{self, Event, History, Sample},
     monitor::STALE_AFTER,
 };
 use serde_json::json;
@@ -22,6 +22,7 @@ const WORKERS: usize = 4;
 pub struct Dashboard {
     pub latest: Option<(Sample, Instant)>,
     pub history: History,
+    pub events: Vec<Event>,
 }
 
 pub fn lock(dashboard: &Mutex<Dashboard>) -> MutexGuard<'_, Dashboard> {
@@ -64,9 +65,17 @@ pub fn route(method: &Method, url: &str, dashboard: &Mutex<Dashboard>, log: &Pat
         "/api/history" => {
             let now_ms = history::unix_ms(SystemTime::now());
             let window_ms = history::WINDOW.as_millis() as u64;
-            let samples: Vec<Sample> = lock(dashboard)
+            let cutoff_ms = now_ms.saturating_sub(window_ms);
+            let dashboard = lock(dashboard);
+            let samples: Vec<Sample> = dashboard
                 .history
-                .since(now_ms.saturating_sub(window_ms))
+                .since(cutoff_ms)
+                .copied()
+                .collect();
+            let events: Vec<Event> = dashboard
+                .events
+                .iter()
+                .filter(|event| event.time_ms >= cutoff_ms)
                 .copied()
                 .collect();
             json_response(json!({
@@ -74,19 +83,18 @@ pub fn route(method: &Method, url: &str, dashboard: &Mutex<Dashboard>, log: &Pat
                 "window_ms": window_ms,
                 "interval_ms": crate::LOG_EVERY.as_millis() as u64,
                 "samples": samples,
+                "events": events,
             }))
         }
         "/readings.csv" => match File::open(log) {
-            Ok(file) => Response::from_file(file)
-                .with_header(header("Content-Type", "text/csv; charset=utf-8"))
-                .with_header(header(
-                    "Content-Disposition",
-                    "attachment; filename=\"air-monitor.csv\"",
-                ))
-                .with_header(header("Cache-Control", "no-store"))
-                .boxed(),
+            Ok(file) => csv_file(file, "air-monitor.csv"),
             Err(e) if e.kind() == io::ErrorKind::NotFound => text(404, "no readings logged yet"),
             Err(e) => text(500, &format!("{}: {e}", log.display())),
+        },
+        "/events.csv" => match File::open(history::events_path(log)) {
+            Ok(file) => csv_file(file, "air-monitor-events.csv"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => text(404, "no restarts logged yet"),
+            Err(e) => text(500, &format!("{}: {e}", history::events_path(log).display())),
         },
         _ => {
             let wanted = if path == "/" { "/index.html" } else { path };
@@ -108,6 +116,17 @@ pub fn route(method: &Method, url: &str, dashboard: &Mutex<Dashboard>, log: &Pat
 
 fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name, value).expect("valid header")
+}
+
+fn csv_file(file: File, filename: &str) -> ResponseBox {
+    Response::from_file(file)
+        .with_header(header("Content-Type", "text/csv; charset=utf-8"))
+        .with_header(header(
+            "Content-Disposition",
+            &format!("attachment; filename=\"{filename}\""),
+        ))
+        .with_header(header("Cache-Control", "no-store"))
+        .boxed()
 }
 
 fn bytes(status: u16, content_type: &str, body: &'static [u8]) -> ResponseBox {
@@ -202,6 +221,14 @@ mod tests {
                 .history
                 .push(sample(now_ms - history::WINDOW.as_millis() as u64 - 60_000));
             dashboard.history.push(sample(now_ms));
+            dashboard.events.push(Event {
+                time_ms: now_ms - history::WINDOW.as_millis() as u64 - 60_000,
+                kind: history::EventKind::Boot,
+            });
+            dashboard.events.push(Event {
+                time_ms: now_ms - 60_000,
+                kind: history::EventKind::Restart,
+            });
         }
         let latest = json("/api/latest", &dashboard);
         assert_eq!(latest["sample"]["co2_ppm"], 840);
@@ -214,6 +241,10 @@ mod tests {
         let history = json("/api/history", &dashboard);
         assert_eq!(history["samples"], json!([sample(now_ms)]));
         assert_eq!(history["interval_ms"], 60_000);
+        assert_eq!(
+            history["events"],
+            json!([{"time_ms": now_ms - 60_000, "kind": "restart"}])
+        );
     }
 
     #[test]
@@ -229,6 +260,34 @@ mod tests {
             (200, "text/csv; charset=utf-8")
         );
         assert_eq!(body, b"time,co2_ppm,temperature_c,humidity_percent\n");
+        Ok(())
+    }
+
+    #[test]
+    fn downloads_the_restart_log_once_it_exists() -> io::Result<()> {
+        let dashboard = Mutex::default();
+        let log = std::env::temp_dir().join(format!(
+            "air-monitor-web-events-{}.csv",
+            std::process::id()
+        ));
+        let events = history::events_path(&log);
+        let _ = std::fs::remove_file(&events);
+        assert_eq!(get("/events.csv", &dashboard, &log).0, 404);
+
+        history::append_event(
+            &events,
+            Event {
+                time_ms: 1_750_000_000_000,
+                kind: history::EventKind::Boot,
+            },
+        )?;
+        let (status, content_type, body) = get("/events.csv", &dashboard, &log);
+        std::fs::remove_file(&events)?;
+        assert_eq!(
+            (status, content_type.as_str()),
+            (200, "text/csv; charset=utf-8")
+        );
+        assert_eq!(body, b"time,event\n2025-06-15T15:06:40Z,boot\n");
         Ok(())
     }
 }

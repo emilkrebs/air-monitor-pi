@@ -1,4 +1,4 @@
-import { areaY, defineChart, lineY, ruleY } from '@tanstack/charts'
+import { areaY, defineChart, lineY, ruleX, ruleY } from '@tanstack/charts'
 import { crosshair } from '@tanstack/charts/crosshair'
 import { createChartCursor, cursorHost } from '@tanstack/charts/cursor'
 import { dot } from '@tanstack/charts/dot'
@@ -11,7 +11,8 @@ import { useEffect, useMemo, useState } from 'preact/hooks'
 
 type Sample = { time_ms: number; co2_ppm: number; temperature_c: number; humidity_percent: number }
 type Latest = { sample: Sample | null; age_seconds: number | null; stale: boolean }
-type History = { now_ms: number; window_ms: number; interval_ms: number; samples: Sample[] }
+type StartEvent = { time_ms: number; kind: 'restart' | 'boot' }
+type History = { now_ms: number; window_ms: number; interval_ms: number; samples: Sample[]; events: StartEvent[] }
 type Metric = {
   key: string
   label: string
@@ -167,8 +168,11 @@ export function App() {
       {METRICS.map((metric) => (
         <HistoryChart key={metric.key} metric={metric} history={history.data} />
       ))}
+      {history.data && <Events history={history.data} />}
       <footer>
         <a href="/readings.csv">Download the CSV log</a>
+        {' · '}
+        <a href="/events.csv">Restart log</a>
         {history.data &&
           ` · ${history.data.samples.length} samples in the last 24 h, one every ${history.data.interval_ms / 60_000} min`}
       </footer>
@@ -203,6 +207,18 @@ function clock(time: Date) {
   return time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 }
 
+function stamp(time: Date | number) {
+  return new Date(time).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' })
+}
+
+// Coarser than `ago`: hours keep their minutes so a long gap stays readable.
+function span(seconds: number) {
+  if (seconds < 90) return `${Math.round(seconds)} s`
+  const minutes = Math.round(seconds / 60)
+  if (minutes < 90) return `${minutes} min`
+  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`
+}
+
 // Local full hours divisible by `every`, so ticks land on 00:00, 06:00, … in the viewer's time zone.
 function hourTicks(start: number, end: number, every: number) {
   const tick = new Date(start)
@@ -214,7 +230,7 @@ function hourTicks(start: number, end: number, every: number) {
   return ticks
 }
 
-function chartFor(metric: Metric, { now_ms, window_ms, interval_ms, samples }: History) {
+function chartFor(metric: Metric, { now_ms, window_ms, interval_ms, samples, events }: History) {
   const start = now_ms - window_ms
   const values = samples.map(metric.pick)
   const min = Math.min(...values)
@@ -240,6 +256,9 @@ function chartFor(metric: Metric, { now_ms, window_ms, interval_ms, samples }: H
     points.push({ time: new Date(s.time_ms), value: metric.pick(s) })
   })
   const last = points[points.length - 1]
+  const starts = events
+    .filter((event) => event.time_ms >= start && event.time_ms <= now_ms)
+    .map((event) => ({ time: new Date(event.time_ms) }))
 
   const drawing = defineChart({
     chart: ({ width }) => ({
@@ -247,6 +266,7 @@ function chartFor(metric: Metric, { now_ms, window_ms, interval_ms, samples }: H
         decorative(areaY(points, { x: 'time', y1: lo, y2: 'value', fill: 'url(#fill)', fillOpacity: 1 })),
         decorative(areaY(rangePoints, { x: 'time', y1: 'low', y2: 'high', fill: 'var(--reference-band)', fillOpacity: 1 })),
         decorative(ruleY([metric.reference.limit], { stroke: 'var(--reference-line)', strokeDasharray: '4 4', strokeWidth: 1 })),
+        decorative(ruleX(starts, { x: 'time', stroke: 'var(--event-line)', strokeDasharray: '3 3', strokeWidth: 1, strokeOpacity: 1 })),
         crosshair<Date, number>({ x: { label: { format: clock } }, y: false }),
         lineY(points, { x: 'time', y: 'value', stroke: 'var(--accent)', strokeWidth: 2 }),
         decorative(dot([last], { x: 'time', y: 'value', r: 3.5, fill: 'var(--accent)' })),
@@ -287,7 +307,7 @@ function chartFor(metric: Metric, { now_ms, window_ms, interval_ms, samples }: H
       use: tooltip,
       placement: ['top', 'right', 'left', 'bottom'],
       content: ([point]) => ({
-        title: point.xValue.toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' }),
+        title: stamp(point.xValue),
         rows: [{ label: metric.label, value: format(point.yValue, metric), color: 'var(--accent)' }],
       }),
     },
@@ -321,6 +341,41 @@ function HistoryChart({ metric, history }: { metric: Metric; history?: History }
           </a>
         ))}
       </p>
+    </section>
+  )
+}
+
+function Events({ history }: { history: History }) {
+  const { events, samples, interval_ms } = history
+  return (
+    <section class="events">
+      <h2>Restarts &amp; power cycles · last 24 h</h2>
+      {events.length ? (
+        <ul>
+          {events.map((event) => {
+            let before: Sample | undefined
+            for (const sample of samples) if (sample.time_ms < event.time_ms) before = sample
+            const gap = before ? event.time_ms - before.time_ms : 0
+            return (
+              <li key={`${event.time_ms}-${event.kind}`}>
+                <strong>{event.kind === 'boot' ? 'Boot' : 'Restart'}</strong>
+                <span class="event-time">{stamp(event.time_ms)}</span>
+                {before && gap > interval_ms * 2.5 && (
+                  <span class="event-gap">
+                    last reading {stamp(before.time_ms)} · no data {span(gap / 1000)}
+                  </span>
+                )}
+                {!before && event.kind === 'boot' && (
+                  <span class="event-gap">no earlier reading in the last 24 h</span>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      ) : (
+        <p class="empty">None in the last 24 h.</p>
+      )}
+      <p class="event-note">Dashed vertical lines on the charts mark these times.</p>
     </section>
   )
 }

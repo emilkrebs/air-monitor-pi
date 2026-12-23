@@ -88,6 +88,8 @@ time,co2_ppm,temperature_c,humidity_percent
 
 Times are in UTC. Download the file with the dashboard's **Download the CSV log** link or `scp <username>@<hostname>.local:~/air-monitor.csv .`. After a restart, the charts are reloaded from this file. Minutes without a valid SCD41 reading are skipped and appear as gaps in the charts. If the existing file has other columns, such as a log from the DHT11 version, it is renamed at startup (for example to `air-monitor.2025-06-15T150540Z.csv`) and a new log is started. The Pi has no real-time clock, so timestamps are correct once it has synced its time over the network.
 
+The program also logs every start to `air-monitor-events.csv` next to the readings log (`time,event`, with `event` either `restart` or `boot`). A start counts as `boot` when no reading was logged since the kernel booted — the Pi was off or rebooting — and as `restart` otherwise (for example a service restart or a new build). The dashboard draws these as dashed vertical lines on all three charts and lists them with local timestamps; when the gap is long, it also shows the last reading before the start and how long the station was silent. The event log's name follows `AIR_MONITOR_LOG` (`air-monitor-events.csv` for the default) and is downloadable from the dashboard's **Restart log** link (`GET /events.csv`).
+
 Optional environment variables:
 
 | Variable | Default | Purpose |
