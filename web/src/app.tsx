@@ -1,4 +1,4 @@
-import { areaY, defineChart, lineY, ruleX, ruleY } from '@tanstack/charts'
+import { areaY, defineChart, lineY, ruleX, ruleY, type ChartBounds } from '@tanstack/charts'
 import { crosshair } from '@tanstack/charts/crosshair'
 import { createChartCursor, cursorHost } from '@tanstack/charts/cursor'
 import { dot } from '@tanstack/charts/dot'
@@ -7,7 +7,7 @@ import { Chart } from '@tanstack/charts/preact'
 import { scaleLinear } from '@tanstack/charts/scales/linear'
 import { scaleUtc } from '@tanstack/charts/scales/time'
 import { tooltip } from '@tanstack/charts/tooltip'
-import { useEffect, useMemo, useState } from 'preact/hooks'
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 
 type Sample = { time_ms: number; co2_ppm: number; temperature_c: number; humidity_percent: number }
 type Latest = { sample: Sample | null; age_seconds: number | null; stale: boolean }
@@ -165,9 +165,7 @@ export function App() {
           <Card key={metric.key} metric={metric} sample={sample} live={live} history={history.data} />
         ))}
       </section>
-      {METRICS.map((metric) => (
-        <HistoryChart key={metric.key} metric={metric} history={history.data} />
-      ))}
+      <HistoryCharts history={history.data} />
       {history.data && <Events history={history.data} />}
       <footer>
         <a href="/readings.csv">Download the CSV log</a>
@@ -230,11 +228,73 @@ function hourTicks(start: number, end: number, every: number) {
   return ticks
 }
 
-function chartFor(metric: Metric, { now_ms, window_ms, interval_ms, samples, events }: History) {
-  const start = now_ms - window_ms
+type Selection = { duration: number; end?: number }
+
+function timeframe(history: History, selection: Selection | undefined, select: (next?: Selection) => void) {
+  const { now_ms, window_ms, interval_ms } = history
+  const earliest = now_ms - window_ms
+  const minimum = Math.min(window_ms, 10 * interval_ms)
+  const duration = Math.min(selection?.duration ?? window_ms, window_ms)
+  // Follow new samples at the live edge, but keep a historical view fixed until it expires.
+  const end = Math.max(earliest + duration, Math.min(selection?.end ?? now_ms, now_ms))
+  const start = end - duration
+  const inView = ({ time_ms }: Sample | StartEvent) => time_ms >= start && time_ms <= end
+
+  function move(nextEnd: number, nextDuration = duration) {
+    const bounded = Math.max(earliest + nextDuration, Math.round(nextEnd))
+    select({ duration: nextDuration, end: bounded >= now_ms ? undefined : bounded })
+  }
+
+  function zoom(factor: number, anchor = end === now_ms ? 1 : 0.5) {
+    const next = Math.max(minimum, Math.min(window_ms, Math.round(duration * factor)))
+    move(end + (next - duration) * (1 - anchor), next)
+  }
+
+  return {
+    start, end, duration, interval_ms, move, zoom,
+    samples: history.samples.filter(inView),
+    events: history.events.filter(inView),
+    full: duration === window_ms,
+    canZoomIn: duration > minimum,
+    canGoEarlier: start > earliest,
+    canGoLater: end < now_ms,
+    label: duration === window_ms ? 'last 24 h' : `${stamp(start)} – ${stamp(end)}`,
+  }
+}
+
+type Timeframe = ReturnType<typeof timeframe>
+
+function HistoryCharts({ history }: { history?: History }) {
+  const [selection, select] = useState<Selection>()
+  const view = useMemo(
+    () => history?.samples.length ? timeframe(history, selection, select) : undefined,
+    [history, selection],
+  )
+  return (
+    <>
+      {view && (
+        <div class="timeframe" role="group" aria-label="Chart timeframe">
+          <span>Drag to pan · Ctrl/⌘ + scroll to zoom</span>
+          <div class="time-controls">
+            <button disabled={!view.canGoEarlier} onClick={() => view.move(view.end - view.duration / 2)} aria-label="Pan earlier">←</button>
+            <button disabled={!view.canGoLater} onClick={() => view.move(view.end + view.duration / 2)} aria-label="Pan later">→</button>
+            <button disabled={view.full} onClick={() => view.zoom(2)} aria-label="Zoom out">−</button>
+            <button disabled={!view.canZoomIn} onClick={() => view.zoom(0.5)} aria-label="Zoom in">+</button>
+            <button disabled={view.full} onClick={() => select(undefined)}>Reset 24 h</button>
+          </div>
+        </div>
+      )}
+      {METRICS.map((metric) => (
+        <HistoryChart key={metric.key} metric={metric} view={view} loading={!history} />
+      ))}
+    </>
+  )
+}
+
+function chartFor(metric: Metric, { start, end, interval_ms, samples, events }: Timeframe) {
   const values = samples.map(metric.pick)
-  const min = Math.min(...values)
-  const max = Math.max(...values)
+  const min = values.length ? Math.min(...values) : metric.reference.max
+  const max = values.length ? Math.max(...values) : metric.reference.max
   const pad = Math.max((max - min) * 0.15, (metric.minSpan - (max - min)) / 2, 0)
   const { step } = metric
   const dataLo = Math.floor((min - pad) / step) * step
@@ -243,7 +303,7 @@ function chartFor(metric: Metric, { now_ms, window_ms, interval_ms, samples, eve
   const hi = Math.max(dataHi, lo + step, metric.reference.max, metric.reference.limit)
   const rangePoints = [
     { time: new Date(start), low: metric.reference.min ?? lo, high: metric.reference.max },
-    { time: new Date(now_ms), low: metric.reference.min ?? lo, high: metric.reference.max },
+    { time: new Date(end), low: metric.reference.min ?? lo, high: metric.reference.max },
   ]
 
   // A null value breaks the line where samples are missing (sensor failures, program restarts).
@@ -256,9 +316,7 @@ function chartFor(metric: Metric, { now_ms, window_ms, interval_ms, samples, eve
     points.push({ time: new Date(s.time_ms), value: metric.pick(s) })
   })
   const last = points[points.length - 1]
-  const starts = events
-    .filter((event) => event.time_ms >= start && event.time_ms <= now_ms)
-    .map((event) => ({ time: new Date(event.time_ms) }))
+  const starts = events.map((event) => ({ time: new Date(event.time_ms) }))
 
   const drawing = defineChart({
     chart: ({ width }) => ({
@@ -269,12 +327,21 @@ function chartFor(metric: Metric, { now_ms, window_ms, interval_ms, samples, eve
         decorative(ruleX(starts, { x: 'time', stroke: 'var(--event-line)', strokeDasharray: '3 3', strokeWidth: 1, strokeOpacity: 1 })),
         crosshair<Date, number>({ x: { label: { format: clock } }, y: false }),
         lineY(points, { x: 'time', y: 'value', stroke: 'var(--accent)', strokeWidth: 2 }),
-        decorative(dot([last], { x: 'time', y: 'value', r: 3.5, fill: 'var(--accent)' })),
+        decorative(dot(last ? [last] : [], { x: 'time', y: 'value', r: 3.5, fill: 'var(--accent)' })),
       ],
       scales: {
         x: {
-          scale: scaleUtc().domain([start, now_ms]),
-          axis: { line: false, ticks: { values: hourTicks(start, now_ms, width < 560 ? 6 : 3), format: clock, size: 0 } },
+          scale: scaleUtc().domain([start, end]),
+          axis: {
+            line: false,
+            ticks: {
+              ...(end - start >= 12 * 3_600_000
+                ? { values: hourTicks(start, end, width < 560 ? 6 : 3) }
+                : { count: width < 560 ? 4 : 8 }),
+              format: clock,
+              size: 0,
+            },
+          },
         },
         y: {
           scale: scaleLinear().domain([lo, hi]),
@@ -314,22 +381,63 @@ function chartFor(metric: Metric, { now_ms, window_ms, interval_ms, samples, eve
   })
 }
 
-function HistoryChart({ metric, history }: { metric: Metric; history?: History }) {
-  const definition = useMemo(() => (history?.samples.length ? chartFor(metric, history) : null), [metric, history])
-  const title = `${metric.label} · last 24 h`
-  const values = history?.samples.map(metric.pick) ?? []
+function HistoryChart({ metric, view, loading }: { metric: Metric; view?: Timeframe; loading: boolean }) {
+  const definition = useMemo(() => (view ? chartFor(metric, view) : null), [metric, view])
+  const plot = useRef<ChartBounds | null>(null)
+  const pointers = useRef(new Map<number, number>()).current
+  const title = `${metric.label} · ${view?.label ?? 'last 24 h'}`
+  const values = view?.samples.map(metric.pick) ?? []
+  const description = values.length
+    ? `${format(Math.min(...values), metric)} to ${format(Math.max(...values), metric)}`
+    : 'No samples in this timeframe'
   return (
     <section class={`chart ${metric.key}`}>
       <h2>{title}</h2>
-      {definition ? (
-        <Chart
-          definition={definition}
-          height={220}
-          ariaLabel={title}
-          ariaDescription={`${metric.reference.note}. ${format(Math.min(...values), metric)} to ${format(Math.max(...values), metric)}`}
-        />
+      {view && definition ? (
+        <div
+          class={`plot${view.full ? '' : ' pannable'}`}
+          onWheel={(event) => {
+            if (!(event.ctrlKey || event.metaKey) || !plot.current) return
+            event.preventDefault()
+            const x = event.clientX - event.currentTarget.getBoundingClientRect().left - plot.current.x
+            const anchor = Math.max(0, Math.min(1, x / plot.current.width))
+            const delta = event.deltaY * (event.deltaMode === 0 ? 1 : 16)
+            view.zoom(2 ** (delta / 240), anchor)
+          }}
+          onPointerDown={(event) => {
+            if (event.button !== 0) return
+            event.currentTarget.setPointerCapture(event.pointerId)
+            pointers.set(event.pointerId, event.clientX)
+          }}
+          onPointerMove={(event) => {
+            const previous = pointers.get(event.pointerId)
+            if (previous === undefined || !plot.current) return
+            pointers.set(event.pointerId, event.clientX)
+            if (pointers.size === 1 && !view.full) {
+              view.move(view.end + (previous - event.clientX) * view.duration / plot.current.width)
+            } else if (pointers.size === 2) {
+              const [a, b] = pointers.values()
+              const other = a === event.clientX ? b : a
+              const distance = Math.abs(event.clientX - other)
+              if (distance > 0) {
+                const x = other - event.currentTarget.getBoundingClientRect().left - plot.current.x
+                view.zoom(Math.abs(previous - other) / distance, x / plot.current.width)
+              }
+            }
+          }}
+          onLostPointerCapture={(event) => pointers.delete(event.pointerId)}
+        >
+          <Chart
+            definition={definition}
+            height={220}
+            ariaLabel={title}
+            ariaDescription={`${metric.reference.note}. ${description}`}
+            onRender={({ scene }) => { plot.current = scene.chart }}
+          />
+          {!values.length && <p class="empty">{description}</p>}
+        </div>
       ) : (
-        <p class="empty">{history ? 'No samples logged yet. One is written every minute.' : 'Loading…'}</p>
+        <p class="empty">{loading ? 'Loading…' : 'No samples logged yet. One is written every minute.'}</p>
       )}
       <p class="chart-reference">
         <span class="reference-swatch" aria-hidden="true" />

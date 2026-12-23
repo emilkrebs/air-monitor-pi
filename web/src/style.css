@@ -167,6 +167,55 @@ footer {
   font-variant-numeric: tabular-nums;
 }
 
+.timeframe,
+.time-controls {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.timeframe {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.time-controls button {
+  min-width: 2.5rem;
+  min-height: 2.5rem;
+  padding: 0 0.65rem;
+  border: 1px solid var(--grid);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.time-controls button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.time-controls button:hover:enabled {
+  border-color: var(--muted);
+}
+
+.plot {
+  touch-action: pan-y;
+  user-select: none;
+}
+
+.plot.pannable {
+  cursor: grab;
+}
+
+.plot.pannable:active {
+  cursor: grabbing;
+}
+
 .chart-reference {
   display: flex;
   flex-wrap: wrap;

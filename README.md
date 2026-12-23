@@ -73,6 +73,8 @@ If the program fails with `Permission denied` on `/dev/i2c-1`, add the user to t
 
 Open `http://<hostname>.local:8080` on any device on the same network. The dashboard shows the current readings, whether they are live, and charts of the last 24 hours (drawn with [TanStack Charts](https://tanstack.com/charts)). Hover over a chart, or focus it and use the arrow keys, to see the exact values at that minute in all three charts. It updates every two seconds. It has no login, so don't expose port 8080 to the internet.
 
+All three charts share one timeframe. Use **+** and **−**, pinch, or hold Ctrl (⌘ on Mac) and scroll over a chart to zoom. Drag horizontally or use **←** and **→** to pan. A view ending at the latest reading follows new data; earlier views stay put until they fall outside the 24-hour history. **Reset 24 h** restores the full day.
+
 The charts shade contextual reference ranges, chosen for sleep quality rather than for regulatory limits. The CO₂ and temperature bands come from a bedroom study that measured sleep efficiency against bedroom conditions (Basner et al. 2023, *Sleep Health*: 62 adults, 14 nights, wrist actigraphy): sleep efficiency was best at ≤ 780 ppm CO₂ and fell with higher CO₂; temperature above ~25 °C was associated with lower sleep efficiency. The 18 °C lower bound is the WHO cold-season minimum. The humidity target concerns indoor moisture and mold, not a proven sleep-quality range. These references are not individualized medical advice:
 
 - [Bedroom environment and sleep (Basner et al. 2023)](https://pubmed.ncbi.nlm.nih.gov/37076419/)
