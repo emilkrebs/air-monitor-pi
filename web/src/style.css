@@ -44,7 +44,12 @@ body {
   max-width: 960px;
   margin: 0 auto;
   padding: 1.25rem;
+}
+
+.app,
+.dashboard {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
 }
 
@@ -100,6 +105,34 @@ h2 {
 
 .status.offline {
   --dot: var(--offline);
+}
+
+.profiles {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.profiles p {
+  margin: 0.35rem 0 0;
+  font-size: 0.8rem;
+}
+
+.profiles [role="alert"] {
+  color: var(--offline);
+}
+
+.profile-controls {
+  flex-wrap: wrap;
+}
+
+form.profile-controls {
+  margin-top: 0.5rem;
+}
+
+.profile-controls :is(select, input) {
+  max-width: 100%;
+  box-sizing: border-box;
+  font-size: 1rem;
 }
 
 .cards {
@@ -168,6 +201,7 @@ footer {
 }
 
 .timeframe,
+.profile-controls,
 .time-controls {
   display: flex;
   align-items: center;
@@ -181,7 +215,8 @@ footer {
   font-size: 0.85rem;
 }
 
-.time-controls button {
+.profile-controls :is(input, select),
+button {
   min-width: 2.5rem;
   min-height: 2.5rem;
   padding: 0 0.65rem;
@@ -191,15 +226,19 @@ footer {
   color: var(--text);
   font: inherit;
   font-weight: 600;
+}
+
+button,
+select {
   cursor: pointer;
 }
 
-.time-controls button:disabled {
+button:disabled {
   opacity: 0.5;
   cursor: default;
 }
 
-.time-controls button:hover:enabled {
+button:hover:enabled {
   border-color: var(--muted);
 }
 

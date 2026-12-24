@@ -2,6 +2,7 @@ mod history;
 // The OLED drawing is only used on Linux, but stays tested everywhere.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod monitor;
+mod profiles;
 mod web;
 
 use monitor::Reading;
@@ -139,64 +140,23 @@ fn run(
     let log =
         PathBuf::from(env::var_os("AIR_MONITOR_LOG").unwrap_or_else(|| "air-monitor.csv".into()));
 
-    if let Some(archived) = history::archive_if_outdated(&log, SystemTime::now())
-        .map_err(|e| format!("checking log {}: {e}", log.display()))?
-    {
-        println!(
-            "{} has columns from an older version; moved it to {}",
-            log.display(),
-            archived.display()
-        );
-    }
-    let history = history::load(&log)
-        .map_err(|e| format!("reading log {}: {e}", log.display()))?;
-    let events_log = history::events_path(&log);
-    if let Some(uptime) = system_uptime {
-        let now = SystemTime::now();
-        let event = history::Event {
-            time_ms: history::unix_ms(now),
-            kind: history::start_kind(now, history.last().map(|s| s.time_ms), uptime),
-        };
-        if let Err(e) = history::append_event(&events_log, event) {
-            eprintln!("Could not append to {}: {e}", events_log.display());
-        }
-    }
-    let events = match history::load_events(&events_log) {
-        Ok(events) => events,
-        Err(e) => {
-            eprintln!("Could not read {}: {e}", events_log.display());
-            Vec::new()
-        }
-    };
-    println!("Logging to {} ({} samples loaded)", log.display(), history.len());
-    let dashboard = Arc::new(Mutex::new(web::Dashboard {
-        latest: None,
-        history,
-        events,
-    }));
-    web::start(&addr, dashboard.clone(), log.clone())?;
+    let dashboard = Arc::new(Mutex::new(profiles::Dashboard::open(log, system_uptime)?));
+    web::start(&addr, dashboard.clone())?;
     println!("Web dashboard listening on http://{addr}");
 
     let mut latest = monitor::Latest::default();
-    let mut next_log = Instant::now();
     loop {
+        let profile = web::lock(&dashboard).profiles.active;
         let now = Instant::now();
         let result = read();
         let shown = latest.update(result.as_ref().ok().copied().flatten(), now);
         match result {
             Ok(Some(reading)) => {
                 let sample = history::Sample::new(SystemTime::now(), reading);
-                let log_it = now >= next_log;
-                if log_it {
-                    next_log = now + LOG_EVERY;
-                    if let Err(e) = history::append(&log, sample) {
-                        eprintln!("Could not append to {}: {e}", log.display());
-                    }
-                }
                 let mut dashboard = web::lock(&dashboard);
-                dashboard.latest = Some((sample, now));
-                if log_it {
-                    dashboard.history.push(sample);
+                // Discard a measurement in flight during a switch.
+                if dashboard.profiles.active == profile {
+                    dashboard.record(sample, now);
                 }
             }
             Err(err) if shown.is_none() => eprintln!(

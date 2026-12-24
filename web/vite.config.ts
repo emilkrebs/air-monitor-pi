@@ -7,6 +7,6 @@ const backend = process.env.AIR_MONITOR_URL ?? 'http://localhost:8080'
 export default defineConfig({
   plugins: [preact()],
   server: {
-    proxy: { '/api': backend, '/readings.csv': backend },
+    proxy: { '/api': backend, '/readings.csv': backend, '/events.csv': backend },
   },
 })

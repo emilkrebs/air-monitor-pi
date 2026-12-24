@@ -10,7 +10,12 @@ import { tooltip } from '@tanstack/charts/tooltip'
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
 
 type Sample = { time_ms: number; co2_ppm: number; temperature_c: number; humidity_percent: number }
-type Latest = { sample: Sample | null; age_seconds: number | null; stale: boolean }
+type Profiles = { active: number; names: string[] }
+type Latest = { sample: Sample | null; age_seconds: number | null; stale: boolean; profiles: Profiles }
+type ProfileChange =
+  | { action: 'switch'; id: number }
+  | { action: 'create'; name: string }
+  | { action: 'rename'; id: number; name: string }
 type StartEvent = { time_ms: number; kind: 'restart' | 'boot' }
 type History = {
   now_ms: number
@@ -100,6 +105,7 @@ const METRICS: Metric[] = [
 function usePoll<T>(url: string, everyMs: number) {
   const [data, setData] = useState<T>()
   const [failed, setFailed] = useState(false)
+  const [revision, setRevision] = useState(0)
   useEffect(() => {
     let stopped = false
     let timer = 0
@@ -128,8 +134,8 @@ function usePoll<T>(url: string, everyMs: number) {
       request?.abort()
       clearTimeout(timer)
     }
-  }, [url, everyMs])
-  return { data, failed }
+  }, [url, everyMs, revision])
+  return { data, failed, refresh: () => setRevision((n) => n + 1) }
 }
 
 function ago(seconds: number) {
@@ -144,10 +150,7 @@ function format(value: number, metric: Metric) {
 
 export function App() {
   const latest = usePoll<Latest>('/api/latest', 2000)
-  // The last 24 h, for the current-value cards; the charts fetch their own timeframe.
-  const summary = usePoll<History>('/api/history', 60_000)
-  const [selection, select] = useState<Selection>()
-  const view = useTimeframe(summary.data, selection, select)
+  const profiles = latest.data?.profiles
   const sample = latest.data?.sample ?? null
   const live = !latest.failed && !!sample && !latest.data?.stale
 
@@ -175,21 +178,113 @@ export function App() {
           {text}
         </span>
       </header>
+      {profiles && (
+        <div class="dashboard" key={profiles.active}>
+          <ProfilePicker profiles={profiles} refresh={latest.refresh} />
+          <Readings profile={profiles.active} sample={sample} live={live} />
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ProfilePicker({ profiles: { active, names }, refresh }: { profiles: Profiles; refresh: () => void }) {
+  const [editing, setEditing] = useState<'create' | 'rename'>()
+  const [name, setName] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  async function change(request: ProfileChange) {
+    setBusy(true)
+    setError('')
+    try {
+      const response = await fetch('/api/profiles', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(request),
+      })
+      if (!response.ok) {
+        setError(await response.text())
+        return
+      }
+      setEditing(undefined)
+      refresh()
+    } catch {
+      setError('Could not confirm the profile change. Check the connection to the Pi.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <section class="profiles" aria-label="Recording profile">
+      <div class="profile-controls">
+        <label for="profile">Recording to</label>
+        <select id="profile" value={active} disabled={busy || !!editing} onChange={(event) => {
+          const id = Number(event.currentTarget.value)
+          event.currentTarget.value = String(active)
+          change({ action: 'switch', id })
+        }}>
+          {names.map((label, id) => <option key={id} value={id}>{label}</option>)}
+        </select>
+        {!editing && (
+          <>
+            <button disabled={busy} onClick={() => {
+              setError('')
+              setName('')
+              setEditing('create')
+            }}>New profile</button>
+            <button disabled={busy} onClick={() => {
+              setError('')
+              setName(names[active])
+              setEditing('rename')
+            }}>Rename</button>
+          </>
+        )}
+      </div>
+      {editing && (
+        <form class="profile-controls" onSubmit={(event) => {
+          event.preventDefault()
+          change(editing === 'create' ? { action: editing, name } : { action: editing, id: active, name })
+        }}>
+          <input aria-label="Profile name" placeholder="Room or borrower" autoFocus required maxLength={40}
+            disabled={busy} value={name} onInput={(event) => setName(event.currentTarget.value)} />
+          <button disabled={busy || !name.trim()}>{editing === 'create' ? 'Create and switch' : 'Save name'}</button>
+          <button type="button" disabled={busy} onClick={() => {
+            setError('')
+            setEditing(undefined)
+          }}>Cancel</button>
+        </form>
+      )}
+      <p>Switching changes where the Pi saves readings for everyone. Anyone with dashboard access can switch profiles.</p>
+      {error && <p role="alert">{error}</p>}
+    </section>
+  )
+}
+
+function Readings({ profile, sample, live }: { profile: number; sample: Sample | null; live: boolean }) {
+  // Reload the last 24 h as soon as the first measurement arrives after a switch.
+  const summary = usePoll<History>(`/api/history?profile=${profile}`, sample ? 60_000 : 2000)
+  const [selection, select] = useState<Selection>()
+  const view = useTimeframe(summary.data, selection, select, profile)
+  return (
+    <>
       <section class="cards">
         {METRICS.map((metric) => (
           <Card key={metric.key} metric={metric} sample={sample} live={live} history={summary.data} />
         ))}
       </section>
+      {summary.failed && <p role="alert">Could not refresh the profile history.</p>}
       <HistoryCharts view={view} />
       {view && <Events view={view} />}
       <footer>
-        <a href="/readings.csv">Download the CSV log</a>
+        <a href={`/readings.csv?profile=${profile}`}>Download the CSV log</a>
         {' · '}
-        <a href="/events.csv">Restart log</a>
+        <a href={`/events.csv?profile=${profile}`}>Restart log</a>
         {summary.data &&
           ` · ${summary.data.total} samples since ${stamp(summary.data.first_ms)}, one every ${summary.data.interval_ms / 60_000} min`}
       </footer>
-    </div>
+    </>
   )
 }
 
@@ -269,7 +364,7 @@ type Selection = { duration: number; end?: number }
 
 // Fetches the selected timeframe from the server, which averages it down to at most MAX_POINTS
 // samples, so any range of the log can be shown without ever downloading the whole file.
-function useTimeframe(summary: History | undefined, selection: Selection | undefined, select: (next?: Selection) => void) {
+function useTimeframe(summary: History | undefined, selection: Selection | undefined, select: (next?: Selection) => void, profile: number) {
   const [loaded, setLoaded] = useState<History>()
   const known = summary !== undefined
   const now_ms = summary?.now_ms ?? 0
@@ -292,7 +387,7 @@ function useTimeframe(summary: History | undefined, selection: Selection | undef
     const controller = new AbortController()
     // Debounced: dragging across a chart must not send a request per pointer move.
     const timer = window.setTimeout(async () => {
-      const url = `/api/history?from=${Math.round(start)}&to=${Math.round(end)}&max_points=${MAX_POINTS}`
+      const url = `/api/history?profile=${profile}&from=${Math.round(start)}&to=${Math.round(end)}&max_points=${MAX_POINTS}`
       try {
         const response = await fetch(url, { signal: controller.signal })
         if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`)
@@ -305,7 +400,7 @@ function useTimeframe(summary: History | undefined, selection: Selection | undef
       clearTimeout(timer)
       controller.abort()
     }
-  }, [known, start, end])
+  }, [known, start, end, profile])
 
   if (!known || !loaded) return undefined
   const samples = loaded.samples.filter((s) => s.time_ms >= start && s.time_ms <= end)
