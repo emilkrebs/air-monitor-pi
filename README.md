@@ -2,6 +2,10 @@
 
 Room air-quality station in Rust. The Pi Zero W displays live CO2, temperature and relative humidity from a Sensirion SCD41 on a 128x64 SSD1306 OLED. It also serves a live web dashboard (Preact) and logs a reading every minute to a CSV file.
 
+![Air monitor dashboard showing CO2, temperature, humidity and a 24-hour CO2 chart](docs/dashboard.png)
+
+*Dashboard preview with simulated readings.*
+
 ## Hardware
 
 - Raspberry Pi Zero W (V1.1, BCM2835 — ARMv6, 512 MB)
@@ -158,3 +162,7 @@ The SCD41 calibrates itself automatically. It assumes that the lowest value it s
 - `Address already in use`: another copy of the program, such as the service, is already running. Stop it, or set `AIR_MONITOR_ADDR` to another port.
 - The dashboard shows **Pi unreachable**: the program isn't running or the network is down. The last values stay visible but dimmed.
 - `No OLED at 0x3C (BusWriteError)` / `No OLED at 0x3D (BusWriteError)`: the I2C bus works, but the display did not answer. Run `i2cdetect -y 1`. If neither `3c` nor `3d` appears, power off the Pi and check the wiring: SCL must be on **pin 5**, not pin 2 (pin 2 is 5V). Also check for loose jumper wires.
+
+## License
+
+Licensed under the [MIT License](LICENSE).
