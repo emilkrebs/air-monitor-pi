@@ -202,7 +202,7 @@ fn load_history(log: &Path) -> io::Result<History> {
         .map_err(|e| io::Error::other(format!("checking log {}: {e}", log.display())))?
     {
         println!(
-            "{} has columns from an older version; moved it to {}",
+            "{} has an unexpected CSV header; moved it to {}",
             log.display(),
             archived.display()
         );

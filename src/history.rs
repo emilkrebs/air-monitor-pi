@@ -186,7 +186,7 @@ pub fn append(path: &Path, sample: Sample) -> io::Result<()> {
     file.write_all(text.as_bytes())
 }
 
-/// Moves a log with other columns (written by an older version) aside, so rows aren't mixed.
+/// Archives a log with a different CSV header to avoid mixing row formats.
 pub fn archive_if_outdated(path: &Path, now: SystemTime) -> io::Result<Option<PathBuf>> {
     let mut first_line = Vec::new();
     match File::open(path) {

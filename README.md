@@ -29,8 +29,6 @@ Power off and unplug the Pi before wiring. The OLED and the SCD41 share the I2C 
 
 Use a 3.3V-compatible SCD41 breakout and follow the labels on the module. Keep the sensor a few centimetres away from the Pi and out of its warm air; otherwise the temperature reads high and the humidity low.
 
-A DHT11 from an earlier version of this project is no longer used and can be removed.
-
 ## Build and deploy
 
 The program is cross-compiled on the Mac for the Pi Zero W (ARMv6) and copied over SSH. It tries OLED addresses `0x3C` and `0x3D`, starts the SCD41's periodic measurement (a new value every 5 seconds) and refreshes the display about every two seconds. The dashboard frontend in `web/` is built first and embedded in the binary, so only one file is copied.
@@ -53,8 +51,6 @@ sudo raspi-config nonint do_i2c 0   # or: sudo raspi-config → Interface Option
 sudo apt install -y i2c-tools
 i2cdetect -y 1                      # the OLED should appear at 3c (or 3d), the SCD41 at 62
 ```
-
-If you enabled the DHT11 driver for an earlier version, remove the `dtoverlay=dht11,gpiopin=4` line from `/boot/firmware/config.txt` (`/boot/config.txt` on Bullseye) and reboot. The program no longer uses it.
 
 ### Build, copy, run
 
@@ -79,11 +75,11 @@ Open `http://<hostname>.local:8080` on any device on the same network. The dashb
 
 ### Profiles for rooms and borrowers
 
-Your existing readings and restart log belong to **Default**. Use **Rename** to give it a room name. When moving the monitor or lending it out, choose **New profile**, enter a name, and select **Create and switch**. The next fresh measurement starts the new log. Use **Recording to** to switch back and continue the previous log.
+The monitor starts with one profile, **Default**. Use **Rename** to give it a room name. When moving the monitor or lending it out, choose **New profile**, enter a name, and select **Create and switch**. The next fresh measurement starts the new log. Use **Recording to** to switch back and continue the previous log.
 
 The selection applies to the whole Pi, not just your browser, and survives restarts. The charts, 24-hour ranges and both CSV downloads follow the active profile. Switching does not count as a restart. **Profiles are not private accounts:** anyone who can reach the dashboard can switch profiles and view their data.
 
-The original log paths stay unchanged. The Pi saves profile names and the active ID in `air-monitor.profiles.json` and uses numbered files such as `air-monitor.profile-1.csv` and `air-monitor.profile-1-events.csv` for additional profiles. All names follow the location and stem of `AIR_MONITOR_LOG`. Back up the JSON file along with the CSVs. Renaming a profile does not rename its files.
+The Pi saves profile names and the active ID in `air-monitor.profiles.json`. The first profile uses `air-monitor.csv` and `air-monitor-events.csv`. Additional profiles use numbered files such as `air-monitor.profile-1.csv` and `air-monitor.profile-1-events.csv`. All names follow the location and stem of `AIR_MONITOR_LOG`. Back up the JSON file along with the CSVs. Renaming a profile does not rename its files.
 
 ### Charts and logs
 
@@ -97,14 +93,18 @@ The charts shade contextual reference ranges, chosen for sleep quality rather th
 - [WHO Housing and health guidelines](https://www.who.int/publications/i/item/9789241550376)
 - [US EPA indoor humidity guidance](https://www.epa.gov/mold/interactive-mold-house-tour)
 
-Every minute, a reading is appended to the active profile's CSV in the program's working directory (`~/air-monitor.csv` for the original profile when started as above). The file grows by about 50 KB per day (about 19 MB per year):
+Every minute, a reading is appended to the active profile's CSV in the program's working directory (`~/air-monitor.csv` for the first profile when started as above). The file grows by about 50 KB per day (about 19 MB per year):
 
 ```csv
 time,co2_ppm,temperature_c,humidity_percent
 2025-06-15T15:05:40Z,812,21.5,45.0
 ```
 
-Times are in UTC. Download the file with the dashboard's **Download the CSV log** link or `scp <username>@<hostname>.local:~/air-monitor.csv .`. At startup the whole file is read into memory (about 16 MB per year of samples) and the charts can show any part of it; samples are never dropped from disk. Minutes without a valid SCD41 reading are skipped and appear as gaps in the charts. If the existing file has other columns, such as a log from the DHT11 version, it is renamed at startup (for example to `air-monitor.2025-06-15T150540Z.csv`) and a new log is started. The Pi has no real-time clock, so timestamps are correct once it has synced its time over the network.
+Times are in UTC. The Pi has no real-time clock, so timestamps are correct once it has synced its time over the network. Minutes without a valid SCD41 reading are skipped and appear as gaps in the charts.
+
+Use **Download the CSV log** on the dashboard to download the active profile's readings. For the first profile, you can also run `scp <username>@<hostname>.local:~/air-monitor.csv .`.
+
+The program keeps all readings on disk. At startup it reads the whole log into memory (about 16 MB per year of samples) so the charts can show any part of it. If the CSV header doesn't match the one above, the program preserves the file under a timestamped name and starts a new log.
 
 The program also logs every start to the active profile's restart log next to the readings log (`time,event`, with `event` either `restart` or `boot`). A start counts as `boot` when no reading was logged in that profile since the kernel booted, and as `restart` otherwise (for example a service restart or a new build). The dashboard draws these as dashed vertical lines on all three charts and lists them with local timestamps; when the gap is long, it also shows the last reading before the start and how long the profile went without data. The event log's name follows `AIR_MONITOR_LOG` (`air-monitor-events.csv` for the default) and is downloadable from the dashboard's **Restart log** link (`GET /events.csv`).
 
