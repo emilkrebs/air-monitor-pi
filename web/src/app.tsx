@@ -2,6 +2,7 @@ import { areaY, defineChart, lineY, ruleY, type ChartBounds } from '@tanstack/ch
 import { crosshair } from '@tanstack/charts/crosshair'
 import { createChartCursor, cursorHost } from '@tanstack/charts/cursor'
 import { dot } from '@tanstack/charts/dot'
+import { focusNearestX } from '@tanstack/charts/focus'
 import { decorative } from '@tanstack/charts/mark/decorative'
 import { Chart } from '@tanstack/charts/preact'
 import { scaleLinear } from '@tanstack/charts/scales/linear'
@@ -473,9 +474,13 @@ function chartFor(metric: Metric, { start, end, step_ms, samples, events }: Time
   const dataHi = Math.ceil((max + pad) / step) * step
   const lo = Math.min(dataLo, metric.reference.min ?? metric.reference.max, metric.reference.limit)
   const hi = Math.max(dataHi, lo + step, metric.reference.max, metric.reference.limit)
+  const starts = events.map((event) => ({ time: new Date(event.time_ms), kind: event.kind }))
+  // Event dots get their own strip below the axis range, so readings never reach them.
+  const bottom = starts.length ? lo - (hi - lo) * 0.08 : lo
+  const eventY = (lo + bottom) / 2
   const rangePoints = [
-    { time: new Date(start), low: metric.reference.min ?? lo, high: metric.reference.max },
-    { time: new Date(end), low: metric.reference.min ?? lo, high: metric.reference.max },
+    { time: new Date(start), low: metric.reference.min ?? bottom, high: metric.reference.max },
+    { time: new Date(end), low: metric.reference.min ?? bottom, high: metric.reference.max },
   ]
 
   // A null value breaks the line where samples are missing (sensor failures, program restarts).
@@ -488,16 +493,14 @@ function chartFor(metric: Metric, { start, end, step_ms, samples, events }: Time
     points.push({ time: new Date(s.time_ms), value: metric.pick(s) })
   })
   const last = points[points.length - 1]
-  const starts = events.map((event) => ({ time: new Date(event.time_ms) }))
-  const eventY = lo + (hi - lo) * 0.04
 
   const drawing = defineChart({
     chart: ({ width }) => ({
       marks: [
-        decorative(areaY(points, { x: 'time', y1: lo, y2: 'value', fill: 'url(#fill)', fillOpacity: 1 })),
+        decorative(areaY(points, { x: 'time', y1: bottom, y2: 'value', fill: 'url(#fill)', fillOpacity: 1 })),
         decorative(areaY(rangePoints, { x: 'time', y1: 'low', y2: 'high', fill: 'var(--reference-band)', fillOpacity: 1 })),
         decorative(ruleY([metric.reference.limit], { stroke: 'var(--reference-line)', strokeDasharray: '4 4', strokeWidth: 1 })),
-        decorative(dot(starts, { x: 'time', y: () => eventY, r: 2.5, fill: 'var(--event-dot)' })),
+        dot(starts, { x: 'time', y: () => eventY, r: 2.5, fill: 'var(--event-dot)' }),
         crosshair<Date, number>({ x: { label: { format: clock } }, y: false }),
         lineY(points, { x: 'time', y: 'value', stroke: 'var(--accent)', strokeWidth: 2 }),
         decorative(dot(last ? [last] : [], { x: 'time', y: 'value', r: 3.5, fill: 'var(--accent)' })),
@@ -521,9 +524,17 @@ function chartFor(metric: Metric, { start, end, step_ms, samples, events }: Time
           },
         },
         y: {
-          scale: scaleLinear().domain([lo, hi]),
+          scale: scaleLinear().domain([bottom, hi]),
           grid: { stroke: 'var(--grid)', strokeOpacity: 1 },
-          axis: { line: false, ticks: { count: 4, size: 0, format: (v: number) => String(Number(v.toFixed(metric.digits))) } },
+          axis: {
+            line: false,
+            ticks: {
+              // Ticks for the readings' range only; the event strip gets no gridlines.
+              values: scaleLinear().domain([lo, hi]).ticks(4),
+              size: 0,
+              format: (v: number) => String(Number(v.toFixed(metric.digits))),
+            },
+          },
         },
       },
       gradients: [
@@ -544,7 +555,20 @@ function chartFor(metric: Metric, { start, end, step_ms, samples, events }: Time
     }),
   })
   return defineChart(drawing, {
-    focus: 'nearest-x',
+    focus: starts.length ? {
+      ...focusNearestX,
+      resolve(points, context) {
+        const distance = (p: (typeof points)[number]) => Math.hypot(p.x - context.x, p.y - context.y)
+        const readings = points.filter((p) => !('kind' in p.datum))
+        // An event wins only near its dot and only if no reading is closer to the pointer.
+        const event = points
+          .filter((p) => 'kind' in p.datum && distance(p) <= 10)
+          .sort((a, b) => distance(a) - distance(b))[0]
+        return event && !readings.some((p) => distance(p) < distance(event))
+          ? [event]
+          : focusNearestX.resolve(readings, context)
+      },
+    } : 'nearest-x',
     maxFocusDistance: Number.POSITIVE_INFINITY,
     cursor: { use: cursorHost, controller: cursor, mode: 'focus', match: 'x' },
     tooltip: {
@@ -552,7 +576,11 @@ function chartFor(metric: Metric, { start, end, step_ms, samples, events }: Time
       placement: ['top', 'right', 'left', 'bottom'],
       content: ([point]) => ({
         title: stamp(point.xValue),
-        rows: [{ label: metric.label, value: format(point.yValue, metric), color: 'var(--accent)' }],
+        rows: [
+          'kind' in point.datum
+            ? { label: 'Event', value: point.datum.kind === 'boot' ? 'Pi boot' : 'Monitor restart', color: 'var(--event-dot)' }
+            : { label: metric.label, value: format(point.yValue, metric), color: 'var(--accent)' },
+        ],
       }),
     },
   })
@@ -660,7 +688,7 @@ function Events({ view }: { view: Timeframe }) {
       ) : (
         <p class="empty">None in this timeframe.</p>
       )}
-      <p class="event-note">Gray dots along the bottom of each chart mark these times.</p>
+      <p class="event-note">Hover over or tap a gray dot at the bottom of a chart to see the event and local time.</p>
     </section>
   )
 }
