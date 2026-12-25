@@ -108,7 +108,7 @@ time,co2_ppm,temperature_c,humidity_percent
 
 Times are in UTC. The Pi has no real-time clock, so timestamps are correct once it has synced its time over the network. Minutes without a valid SCD41 reading are skipped and appear as gaps in the charts.
 
-The program also logs every start on the Pi to the active profile. A start counts as `boot` when no reading was logged in that profile since the kernel booted, and as `restart` otherwise (for example a service restart or a new build). The dashboard draws these as dashed vertical lines on all three charts and lists them with local timestamps; when the gap is long, it also shows the last reading before the start and how long the profile went without data. Use **Restart log** (`GET /events.csv`) to export these events as `time,event`.
+The program also logs every start on the Pi to the active profile. A start counts as `boot` when no reading was logged in that profile since the kernel booted, and as `restart` otherwise (for example a service restart or a new build). The dashboard marks these times with small gray dots along the bottom of all three charts and lists them with local timestamps; when the gap is long, it also shows the last reading before the start and how long the profile went without data. Use **Restart log** (`GET /events.csv`) to export these events as `time,event`.
 
 Optional environment variables:
 

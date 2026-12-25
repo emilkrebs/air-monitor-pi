@@ -7,7 +7,7 @@
   --grid: #e4e7ec;
   --reference-band: rgb(47 158 68 / 0.12);
   --reference-line: #2f9e44;
-  --event-line: #8a94a6;
+  --event-dot: #8a94a6;
   --co2: #7048e8;
   --temperature: #e8590c;
   --humidity: #1c7ed6;
@@ -27,7 +27,7 @@
     --grid: #2a313b;
     --reference-band: rgb(105 219 124 / 0.16);
     --reference-line: #69db7c;
-    --event-line: #98a2b3;
+    --event-dot: #98a2b3;
     --co2: #9775fa;
     --temperature: #ff922b;
     --humidity: #4dabf7;

@@ -1,4 +1,4 @@
-import { areaY, defineChart, lineY, ruleX, ruleY, type ChartBounds } from '@tanstack/charts'
+import { areaY, defineChart, lineY, ruleY, type ChartBounds } from '@tanstack/charts'
 import { crosshair } from '@tanstack/charts/crosshair'
 import { createChartCursor, cursorHost } from '@tanstack/charts/cursor'
 import { dot } from '@tanstack/charts/dot'
@@ -489,6 +489,7 @@ function chartFor(metric: Metric, { start, end, step_ms, samples, events }: Time
   })
   const last = points[points.length - 1]
   const starts = events.map((event) => ({ time: new Date(event.time_ms) }))
+  const eventY = lo + (hi - lo) * 0.04
 
   const drawing = defineChart({
     chart: ({ width }) => ({
@@ -496,7 +497,7 @@ function chartFor(metric: Metric, { start, end, step_ms, samples, events }: Time
         decorative(areaY(points, { x: 'time', y1: lo, y2: 'value', fill: 'url(#fill)', fillOpacity: 1 })),
         decorative(areaY(rangePoints, { x: 'time', y1: 'low', y2: 'high', fill: 'var(--reference-band)', fillOpacity: 1 })),
         decorative(ruleY([metric.reference.limit], { stroke: 'var(--reference-line)', strokeDasharray: '4 4', strokeWidth: 1 })),
-        decorative(ruleX(starts, { x: 'time', stroke: 'var(--event-line)', strokeDasharray: '3 3', strokeWidth: 1, strokeOpacity: 1 })),
+        decorative(dot(starts, { x: 'time', y: () => eventY, r: 2.5, fill: 'var(--event-dot)' })),
         crosshair<Date, number>({ x: { label: { format: clock } }, y: false }),
         lineY(points, { x: 'time', y: 'value', stroke: 'var(--accent)', strokeWidth: 2 }),
         decorative(dot(last ? [last] : [], { x: 'time', y: 'value', r: 3.5, fill: 'var(--accent)' })),
@@ -659,7 +660,7 @@ function Events({ view }: { view: Timeframe }) {
       ) : (
         <p class="empty">None in this timeframe.</p>
       )}
-      <p class="event-note">Dashed vertical lines on the charts mark these times.</p>
+      <p class="event-note">Gray dots along the bottom of each chart mark these times.</p>
     </section>
   )
 }
