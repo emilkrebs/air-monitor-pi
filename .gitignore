@@ -4,3 +4,5 @@
 /air-monitor.profiles.json
 /air-monitor.profiles.json.tmp
 /air-monitor.*.csv
+/air-monitor.sqlite3
+/air-monitor.sqlite3-*

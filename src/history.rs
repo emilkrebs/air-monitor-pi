@@ -1,9 +1,9 @@
 use crate::monitor::Reading;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use serde::Serialize;
 use std::{
-    collections::VecDeque,
-    fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, Write},
+    fs::File,
+    io::{self, BufRead, BufReader, Cursor, Read},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -31,6 +31,15 @@ impl Sample {
         }
     }
 
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            time_ms: row.get(0)?,
+            co2_ppm: row.get(1)?,
+            temperature_c: row.get(2)?,
+            humidity_percent: row.get(3)?,
+        })
+    }
+
     fn to_csv(self) -> String {
         let time = UNIX_EPOCH + Duration::from_millis(self.time_ms);
         format!(
@@ -50,7 +59,10 @@ impl Sample {
             temperature_c: fields.next()?.parse().ok()?,
             humidity_percent: fields.next()?.parse().ok()?,
         };
-        fields.next().is_none().then_some(sample)
+        (fields.next().is_none()
+            && sample.temperature_c.is_finite()
+            && sample.humidity_percent.is_finite())
+        .then_some(sample)
     }
 }
 
@@ -93,6 +105,20 @@ pub struct Event {
 }
 
 impl Event {
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        let kind: String = row.get(1)?;
+        Ok(Self {
+            time_ms: row.get(0)?,
+            kind: EventKind::parse(&kind).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    format!("Unknown event kind: {kind}").into(),
+                )
+            })?,
+        })
+    }
+
     fn to_csv(self) -> String {
         let time = UNIX_EPOCH + Duration::from_millis(self.time_ms);
         format!(
@@ -127,103 +153,300 @@ pub fn start_kind(now: SystemTime, last_sample_ms: Option<u64>, uptime: Duration
     }
 }
 
-pub fn append_event(path: &Path, event: Event) -> io::Result<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    let mut text = String::new();
-    if file.metadata()?.len() == 0 {
-        text = format!("{EVENTS_HEADER}\n");
-    }
-    text += &event.to_csv();
-    file.write_all(text.as_bytes())
-}
-
-/// Every logged start event, oldest first.
-pub fn load_events(path: &Path) -> io::Result<Vec<Event>> {
-    let text = match fs::read_to_string(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        result => result?,
-    };
-    Ok(text.lines().filter_map(Event::from_csv).collect())
-}
-
-/// All logged samples, oldest first. Kept in memory forever (1/min is ~16 MB a year), so the
-/// dashboard can show any timeframe; clients ask for a slice instead of the whole thing.
-#[derive(Debug, Default)]
-pub struct History(VecDeque<Sample>);
-
-impl History {
-    pub fn push(&mut self, sample: Sample) {
-        self.0.push_back(sample);
-    }
-
-    /// Samples inside `[from_ms, to_ms]`, oldest first.
-    pub fn range(&self, from_ms: u64, to_ms: u64) -> impl Iterator<Item = &Sample> {
-        self.0
-            .iter()
-            .filter(move |sample| sample.time_ms >= from_ms && sample.time_ms <= to_ms)
-    }
-
-    pub fn first(&self) -> Option<&Sample> {
-        self.0.front()
-    }
-
-    pub fn last(&self) -> Option<&Sample> {
-        self.0.back()
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-}
-
-pub fn append(path: &Path, sample: Sample) -> io::Result<()> {
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    let mut text = String::new();
-    if file.metadata()?.len() == 0 {
-        text = format!("{HEADER}\n");
-    }
-    text += &sample.to_csv();
-    file.write_all(text.as_bytes())
-}
-
-/// Archives a log with a different CSV header to avoid mixing row formats.
-pub fn archive_if_outdated(path: &Path, now: SystemTime) -> io::Result<Option<PathBuf>> {
-    let mut first_line = Vec::new();
-    match File::open(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        file => BufReader::new(file?).read_until(b'\n', &mut first_line)?,
-    };
-    if first_line.is_empty() || first_line.trim_ascii_end() == HEADER.as_bytes() {
-        return Ok(None);
-    }
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    let stamp = humantime::format_rfc3339_seconds(now)
-        .to_string()
-        .replace(':', "");
-    let archived = path.with_file_name(format!("{stem}.{stamp}.csv"));
-    fs::rename(path, &archived)?;
-    Ok(Some(archived))
-}
-
-/// Loads the whole log, skipping unparseable lines (header, cut-off writes).
-pub fn load(path: &Path) -> io::Result<History> {
+fn import<T>(
+    path: &Path,
+    header: &str,
+    parse: fn(&str) -> Option<T>,
+    insert: impl Fn(T) -> rusqlite::Result<()>,
+) -> io::Result<()> {
     let file = match File::open(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(History::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         result => result?,
     };
-    let mut history = History::default();
-    for line in BufReader::new(file).split(b'\n') {
+    let mut lines = BufReader::new(file).split(b'\n');
+    let Some(first) = lines.next().transpose()? else {
+        return Ok(());
+    };
+    if first.trim_ascii_end() != header.as_bytes() {
+        eprintln!("Skipping {}: unexpected CSV header", path.display());
+        return Ok(());
+    }
+    let mut skipped = 0;
+    for line in lines {
         let line = line?;
-        if let Some(sample) = std::str::from_utf8(&line).ok().and_then(Sample::from_csv) {
-            history.push(sample);
+        if let Some(item) = std::str::from_utf8(&line).ok().and_then(parse) {
+            insert(item).map_err(io::Error::other)?;
+        } else {
+            skipped += 1;
         }
     }
-    Ok(history)
+    if skipped > 0 {
+        eprintln!("Skipped {skipped} malformed rows in {}", path.display());
+    }
+    Ok(())
+}
+
+pub struct History {
+    db: Connection,
+    path: PathBuf,
+}
+
+impl History {
+    pub fn open(base: &Path, logs: impl Iterator<Item = PathBuf>) -> io::Result<Self> {
+        let path = if base.extension().is_some_and(|ext| ext == "csv") {
+            base.with_extension("sqlite3")
+        } else {
+            let mut name = base.as_os_str().to_owned();
+            name.push(".sqlite3");
+            PathBuf::from(name)
+        };
+        let mut db = Connection::open(&path).map_err(io::Error::other)?;
+        let mode: String = db
+            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+            .map_err(io::Error::other)?;
+        if mode != "wal" {
+            return Err(io::Error::other(format!(
+                "Could not enable WAL on {}",
+                path.display()
+            )));
+        }
+        let tx = db.transaction().map_err(io::Error::other)?;
+        let version: i64 = tx
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(io::Error::other)?;
+        match version {
+            0 => {
+                tx.execute_batch(include_str!("history.sql"))
+                    .map_err(io::Error::other)?;
+                for (id, log) in logs.enumerate() {
+                    import(&log, HEADER, Sample::from_csv, |s| {
+                        insert_sample(&tx, id, s)
+                    })?;
+                    import(&events_path(&log), EVENTS_HEADER, Event::from_csv, |e| {
+                        insert_event(&tx, id, e)
+                    })?;
+                }
+            }
+            1 => {}
+            _ => {
+                return Err(io::Error::other(format!(
+                    "Unsupported database version {version}"
+                )));
+            }
+        }
+        tx.commit().map_err(io::Error::other)?;
+        println!("Logging to {}", path.display());
+        Ok(Self { db, path })
+    }
+
+    pub fn append(&self, profile: usize, sample: Sample) -> rusqlite::Result<()> {
+        insert_sample(&self.db, profile, sample)
+    }
+
+    pub fn append_event(&self, profile: usize, event: Event) -> rusqlite::Result<()> {
+        insert_event(&self.db, profile, event)
+    }
+
+    pub fn last(&self, profile: usize) -> rusqlite::Result<Option<u64>> {
+        self.db
+            .query_row(
+                "SELECT last_ms FROM stats WHERE profile_id = ?",
+                [profile],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    pub fn has_data(&self, profile: usize) -> rusqlite::Result<bool> {
+        self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM stats WHERE profile_id = ?1)
+                 OR EXISTS(SELECT 1 FROM events WHERE profile_id = ?1)",
+            [profile],
+            |r| r.get(0),
+        )
+    }
+
+    // A reader owns its transaction so neither charts nor slow downloads hold the dashboard lock.
+    pub fn reader(&self, profile: usize) -> rusqlite::Result<Reader> {
+        let db = Connection::open_with_flags(&self.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.execute_batch("BEGIN")?;
+        Ok(Reader { db, profile })
+    }
+}
+
+fn insert_sample(db: &Connection, profile: usize, sample: Sample) -> rusqlite::Result<()> {
+    db.prepare_cached(
+        "INSERT INTO readings (profile_id, time_ms, co2_ppm, temperature_c, humidity_percent)
+                       VALUES (?, ?, ?, ?, ?)",
+    )?
+    .execute(params![
+        profile,
+        sample.time_ms,
+        sample.co2_ppm,
+        sample.temperature_c,
+        sample.humidity_percent
+    ])?;
+    Ok(())
+}
+
+fn insert_event(db: &Connection, profile: usize, event: Event) -> rusqlite::Result<()> {
+    db.prepare_cached("INSERT INTO events (profile_id, time_ms, kind) VALUES (?, ?, ?)")?
+        .execute(params![profile, event.time_ms, event.kind.as_str()])?;
+    Ok(())
+}
+
+pub struct Reader {
+    db: Connection,
+    profile: usize,
+}
+
+#[derive(Serialize)]
+pub struct Range {
+    now_ms: u64,
+    first_ms: u64,
+    last_ms: u64,
+    interval_ms: u64,
+    step_ms: u64,
+    total: u64,
+    from_ms: u64,
+    to_ms: u64,
+    samples: Vec<Sample>,
+    events: Vec<Event>,
+}
+
+impl Reader {
+    pub fn range(
+        &self,
+        now_ms: u64,
+        from: u64,
+        to: u64,
+        max_points: u64,
+    ) -> rusqlite::Result<Range> {
+        let (first_ms, last_ms, total) = self
+            .db
+            .query_row(
+                "SELECT first_ms, last_ms, total FROM stats WHERE profile_id = ?",
+                [self.profile],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .unwrap_or((now_ms, now_ms, 0u64));
+        let to_ms = to.min(now_ms);
+        let from_ms = from.max(first_ms).min(to_ms);
+        let bounds = params![self.profile, from_ms, to_ms];
+        let count: u64 = if from_ms <= first_ms && to_ms >= last_ms {
+            total
+        } else {
+            self.db.query_row(
+                "SELECT count(*) FROM readings WHERE profile_id = ? AND time_ms BETWEEN ? AND ?",
+                bounds,
+                |r| r.get(0),
+            )?
+        };
+        let interval_ms = crate::LOG_EVERY.as_millis() as u64;
+        let by_count = count.div_ceil(max_points);
+        let by_span = (to_ms - from_ms).div_ceil(interval_ms * max_points);
+        let step_ms = interval_ms * by_count.max(by_span).max(1);
+        let samples = if step_ms == interval_ms {
+            self.db
+                .prepare(
+                    "SELECT time_ms, co2_ppm, temperature_c, humidity_percent FROM readings
+                 WHERE profile_id = ? AND time_ms BETWEEN ? AND ? ORDER BY time_ms, id",
+                )?
+                .query_map(bounds, Sample::from_row)?
+                .collect::<rusqlite::Result<_>>()?
+        } else {
+            // Epoch-aligned buckets stay fixed when panning. Place each point at its mean time.
+            self.db.prepare(
+                "SELECT CAST(round(avg(time_ms)) AS INTEGER), CAST(round(avg(co2_ppm)) AS INTEGER),
+                        round(avg(temperature_c), 1), round(avg(humidity_percent), 1)
+                 FROM readings WHERE profile_id = ?1 AND time_ms BETWEEN ?2 AND ?3
+                 GROUP BY time_ms / ?4 ORDER BY time_ms / ?4",
+            )?.query_map(params![self.profile, from_ms, to_ms, step_ms], Sample::from_row)?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let events = self
+            .db
+            .prepare(
+                "SELECT time_ms, kind FROM events WHERE profile_id = ? AND time_ms BETWEEN ? AND ?
+             ORDER BY time_ms, id",
+            )?
+            .query_map(bounds, Event::from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Range {
+            now_ms,
+            first_ms,
+            last_ms,
+            interval_ms,
+            step_ms,
+            total,
+            from_ms,
+            to_ms,
+            samples,
+            events,
+        })
+    }
+
+    pub fn csv(self, events: bool) -> rusqlite::Result<Option<Csv>> {
+        let header = if events { EVENTS_HEADER } else { HEADER };
+        let mut csv = Csv {
+            reader: self,
+            events,
+            after: (0, 0),
+            chunk: Cursor::new(format!("{header}\n").into_bytes()),
+        };
+        Ok(csv.fill()?.then_some(csv))
+    }
+}
+
+pub struct Csv {
+    reader: Reader,
+    events: bool,
+    after: (u64, i64),
+    chunk: Cursor<Vec<u8>>,
+}
+
+impl Csv {
+    // Page by timestamp and ID, not OFFSET: repeated timestamps must not lose rows.
+    fn fill(&mut self) -> rusqlite::Result<bool> {
+        let sql = if self.events {
+            "SELECT time_ms, kind, id FROM events WHERE profile_id = ? AND (time_ms, id) > (?, ?)
+             ORDER BY time_ms, id LIMIT 512"
+        } else {
+            "SELECT time_ms, co2_ppm, temperature_c, humidity_percent, id FROM readings
+             WHERE profile_id = ? AND (time_ms, id) > (?, ?) ORDER BY time_ms, id LIMIT 512"
+        };
+        let mut stmt = self.reader.db.prepare_cached(sql)?;
+        let mut rows = stmt.query(params![self.reader.profile, self.after.0, self.after.1])?;
+        let start = self.after;
+        while let Some(row) = rows.next()? {
+            let line = if self.events {
+                Event::from_row(row)?.to_csv()
+            } else {
+                Sample::from_row(row)?.to_csv()
+            };
+            self.chunk.get_mut().extend_from_slice(line.as_bytes());
+            self.after = (row.get(0)?, row.get("id")?);
+        }
+        Ok(start != self.after)
+    }
+}
+
+impl Read for Csv {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.chunk.position() == self.chunk.get_ref().len() as u64 {
+            self.chunk.get_mut().clear();
+            self.chunk.set_position(0);
+            self.fill().map_err(io::Error::other)?;
+        }
+        self.chunk.read(buf)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn sample(time_s: u64, temperature_c: f64) -> Sample {
         Sample {
@@ -235,104 +458,66 @@ mod tests {
     }
 
     #[test]
-    fn csv_log_round_trips_and_reload_keeps_every_sample() -> io::Result<()> {
-        let path = std::env::temp_dir().join(format!("air-monitor-log-{}.csv", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let day_s = WINDOW.as_secs();
-        let now_s = 1_750_000_000;
-        let samples = [
-            sample(now_s - day_s - 60, 18.0),
-            sample(now_s - day_s, 19.0),
-            sample(now_s - 60, 21.5),
-        ];
-        for s in samples {
-            append(&path, s)?;
-        }
-        let mut text = std::fs::read_to_string(&path)?;
-        assert_eq!(text.lines().next(), Some(HEADER));
-        assert_eq!(
-            text.lines().nth(3),
-            Some("2025-06-15T15:05:40Z,750,21.5,45.0")
-        );
-
-        text += "2025-06-15T15:06:2"; // cut off by a power loss
-        std::fs::write(&path, text)?;
-        let history = load(&path)?;
-        std::fs::remove_file(&path)?;
-        assert_eq!(history.range(0, u64::MAX).copied().collect::<Vec<_>>(), samples);
-        Ok(())
-    }
-
-    #[test]
-    fn moves_a_log_with_old_columns_aside_and_keeps_a_current_one() -> io::Result<()> {
-        let dir = std::env::temp_dir().join(format!("air-monitor-archive-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir(&dir)?;
-        let path = dir.join("air-monitor.csv");
-        let now = UNIX_EPOCH + Duration::from_secs(1_750_000_000);
-        assert_eq!(archive_if_outdated(&path, now)?, None);
-
-        append(&path, sample(1_750_000_000, 21.0))?;
-        assert_eq!(archive_if_outdated(&path, now)?, None);
-
+    fn imports_all_logs_once_and_leaves_sources_untouched() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().join("custom.csv");
+        let second = dir.path().join("custom.profile-1.csv");
         let old = "time,temperature_c,humidity_percent\n2025-06-15T15:05:40Z,21.5,45.0\n";
-        fs::write(&path, old)?;
-        let archived = archive_if_outdated(&path, now)?;
-        let expected = dir.join("air-monitor.2025-06-15T150640Z.csv");
-        let moved = fs::read_to_string(&expected)?;
-        let current_exists = path.exists();
-        fs::remove_dir_all(&dir)?;
-        assert_eq!(archived, Some(expected));
-        assert_eq!(moved, old);
-        assert!(!current_exists);
+        fs::write(&base, old)?;
+        let text = format!("{HEADER}\n2025-06-15T15:05:40Z,750,21.5,45.0\n2025-06-15T15:06:2");
+        fs::write(&second, &text)?;
+        fs::write(
+            dir.path().join("custom.profile-1-events.csv"),
+            "time,event\n2025-06-15T15:06:40Z,restart\n",
+        )?;
+        for _ in 0..2 {
+            let history = History::open(&base, [base.clone(), second.clone()].into_iter())?;
+            assert!(!history.has_data(0)?);
+            let now = 1_750_000_000_000;
+            let range = history.reader(1)?.range(now, 0, now, 2000)?;
+            assert_eq!(range.samples, [sample(1_749_999_940, 21.5)]);
+            assert_eq!(
+                range.events,
+                [Event {
+                    time_ms: now,
+                    kind: EventKind::Restart
+                }]
+            );
+        }
+        assert_eq!(fs::read_to_string(&base)?, old);
+        assert_eq!(fs::read_to_string(&second)?, text);
         Ok(())
     }
 
     #[test]
-    fn history_keeps_samples_older_than_the_default_window_and_slices_ranges() {
-        let mut history = History::default();
-        history.push(sample(0, 20.0));
-        history.push(sample(WINDOW.as_secs(), 21.0));
-        history.push(sample(WINDOW.as_secs() + 1, 22.0));
-        assert_eq!(history.len(), 3);
-        assert_eq!(history.first().map(|s| s.time_ms), Some(0));
-        assert_eq!(history.last().map(|s| s.time_ms), Some((WINDOW.as_secs() + 1) * 1000));
-        assert_eq!(history.range(0, WINDOW.as_millis() as u64).count(), 2);
-        assert_eq!(history.range(WINDOW.as_millis() as u64 + 1, u64::MAX).count(), 1);
+    fn failed_import_rolls_back_before_retry() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().join("air-monitor.csv");
+        fs::write(&base, format!("{HEADER}\n{}", sample(0, 20.0).to_csv()))?;
+        let events = events_path(&base);
+        fs::create_dir(&events)?;
+        let open = || History::open(&base, std::iter::once(base.clone()));
+        assert!(open().is_err());
+        fs::remove_dir(events)?;
+        assert_eq!(open()?.reader(0)?.range(0, 0, 0, 100)?.total, 1);
+        Ok(())
     }
 
     #[test]
-    fn start_events_round_trip_from_every_entry() -> io::Result<()> {
-        let dir = std::env::temp_dir().join(format!("air-monitor-events-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir(&dir)?;
-        let path = events_path(&dir.join("air-monitor.csv"));
-        assert_eq!(path, dir.join("air-monitor-events.csv"));
-        let now_s = 1_750_000_000;
-        let old = Event {
-            time_ms: (now_s - WINDOW.as_secs() - 120) * 1000,
-            kind: EventKind::Boot,
-        };
-        let restart = Event {
-            time_ms: now_s * 1000,
-            kind: EventKind::Restart,
-        };
-        let boot = Event {
-            time_ms: (now_s + 60) * 1000,
-            kind: EventKind::Boot,
-        };
-        for event in [old, restart, boot] {
-            append_event(&path, event)?;
-        }
-        let text = fs::read_to_string(&path)?;
-        let loaded = load_events(&path)?;
-        fs::remove_dir_all(&dir)?;
-        assert_eq!(text.lines().next(), Some(EVENTS_HEADER));
-        assert_eq!(
-            text.lines().nth(2),
-            Some("2025-06-15T15:06:40Z,restart")
-        );
-        assert_eq!(loaded, vec![old, restart, boot]);
+    fn paged_csv_keeps_equal_timestamps_and_a_consistent_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().join("air-monitor.csv");
+        let rows = sample(0, 20.0).to_csv().repeat(513);
+        fs::write(&base, format!("{HEADER}\n{rows}"))?;
+        let history = History::open(&base, std::iter::once(base.clone()))?;
+        let mut csv = history.reader(0)?.csv(false)?.unwrap();
+        history.append(0, sample(60, 20.1))?;
+        let mut text = String::new();
+        csv.read_to_string(&mut text)?;
+        assert_eq!(text, format!("{HEADER}\n{rows}"));
+        assert_eq!(history.last(0)?, Some(60_000));
         Ok(())
     }
 

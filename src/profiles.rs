@@ -63,11 +63,11 @@ impl Profiles {
         fs::rename(temp, path)
     }
 
-    fn log(&self, base: &Path) -> PathBuf {
-        if self.active == 0 {
+    fn legacy_log(base: &Path, id: usize) -> PathBuf {
+        if id == 0 {
             base.to_owned()
         } else {
-            base.with_extension(format!("profile-{}.csv", self.active))
+            base.with_extension(format!("profile-{id}.csv"))
         }
     }
 
@@ -106,77 +106,59 @@ impl Profiles {
     }
 }
 
-#[derive(Default)]
 pub struct Dashboard {
     base: PathBuf,
     pub profiles: Profiles,
     pub latest: Option<(Sample, Instant)>,
     pub history: History,
-    pub events: Vec<Event>,
     next_log: Option<Instant>,
 }
 
 impl Dashboard {
     pub fn open(base: PathBuf, uptime: Option<Duration>) -> io::Result<Self> {
         let profiles = Profiles::load(&base)?;
-        let log = profiles.log(&base);
-        let history = load_history(&log)?;
-        let events_log = history::events_path(&log);
+        let logs = (0..profiles.names.len()).map(|id| Profiles::legacy_log(&base, id));
+        let history = History::open(&base, logs)?;
         if let Some(uptime) = uptime {
             let now = SystemTime::now();
+            let last = history.last(profiles.active).map_err(io::Error::other)?;
             let event = Event {
                 time_ms: history::unix_ms(now),
-                kind: history::start_kind(now, history.last().map(|s| s.time_ms), uptime),
+                kind: history::start_kind(now, last, uptime),
             };
-            if let Err(e) = history::append_event(&events_log, event) {
-                eprintln!("Could not append to {}: {e}", events_log.display());
+            if let Err(e) = history.append_event(profiles.active, event) {
+                eprintln!("Could not log start event: {e}");
             }
         }
-        let events = history::load_events(&events_log).unwrap_or_else(|e| {
-            eprintln!("Could not read {}: {e}", events_log.display());
-            Vec::new()
-        });
-        println!(
-            "Logging to {} ({} samples loaded)",
-            log.display(),
-            history.len()
-        );
         Ok(Self {
             base,
             profiles,
             history,
-            events,
-            ..Self::default()
+            latest: None,
+            next_log: None,
         })
-    }
-
-    pub fn log(&self) -> PathBuf {
-        self.profiles.log(&self.base)
     }
 
     pub fn change(&mut self, change: Change) -> io::Result<()> {
         let mut next = self.profiles.clone();
         next.apply(change)?;
-        let switched = if next.active != self.profiles.active {
-            let log = next.log(&self.base);
-            let events_log = history::events_path(&log);
-            if next.names.len() > self.profiles.names.len()
-                && (log.try_exists()? || events_log.try_exists()?)
+        if next.names.len() > self.profiles.names.len() {
+            let log = Profiles::legacy_log(&self.base, next.active);
+            if log.try_exists()?
+                || history::events_path(&log).try_exists()?
+                || self
+                    .history
+                    .has_data(next.active)
+                    .map_err(io::Error::other)?
             {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "Profile log already exists",
                 ));
             }
-            Some((load_history(&log)?, history::load_events(&events_log)?))
-        } else {
-            None
-        };
-        // Only replace the in-memory view once both loading and persistence succeeded.
+        }
         next.save(&self.base)?;
-        if let Some((history, events)) = switched {
-            self.history = history;
-            self.events = events;
+        if next.active != self.profiles.active {
             self.latest = None;
             self.next_log = None;
         }
@@ -188,24 +170,9 @@ impl Dashboard {
         self.latest = Some((sample, now));
         if self.next_log.is_none_or(|next| now >= next) {
             self.next_log = Some(now + crate::LOG_EVERY);
-            let log = self.log();
-            if let Err(e) = history::append(&log, sample) {
-                eprintln!("Could not append to {}: {e}", log.display());
+            if let Err(e) = self.history.append(self.profiles.active, sample) {
+                eprintln!("Could not log reading: {e}");
             }
-            self.history.push(sample);
         }
     }
-}
-
-fn load_history(log: &Path) -> io::Result<History> {
-    if let Some(archived) = history::archive_if_outdated(log, SystemTime::now())
-        .map_err(|e| io::Error::other(format!("checking log {}: {e}", log.display())))?
-    {
-        println!(
-            "{} has an unexpected CSV header; moved it to {}",
-            log.display(),
-            archived.display()
-        );
-    }
-    history::load(log).map_err(|e| io::Error::other(format!("reading log {}: {e}", log.display())))
 }

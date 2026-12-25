@@ -1,11 +1,6 @@
-use crate::{
-    history::{self, Event, Sample},
-    monitor::STALE_AFTER,
-    profiles::Dashboard,
-};
+use crate::{history, monitor::STALE_AFTER, profiles::Dashboard};
 use serde_json::json;
 use std::{
-    fs::File,
     io::{self, Read},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     thread,
@@ -111,25 +106,30 @@ fn route(method: &Method, url: &str, dashboard: &Mutex<Dashboard>) -> ResponseBo
             if query_param(url, "profile").is_some_and(|id| id.parse() != Ok(active)) {
                 return text(409, "Active profile changed. Refresh the dashboard.");
             }
+            let reader = dashboard.history.reader(active);
+            drop(dashboard);
+            let reader = match reader {
+                Ok(reader) => reader,
+                Err(e) => return history_error(e),
+            };
             if path == "/api/history" {
-                return history_json(&dashboard, url);
+                return history_json(&reader, url);
             }
-            let mut log = dashboard.log();
             let mut filename = "air-monitor".to_owned();
             if active != 0 {
                 filename += &format!(".profile-{active}");
             }
-            let missing = if path == "/events.csv" {
-                log = history::events_path(&log);
+            let events = path == "/events.csv";
+            let missing = if events {
                 filename += "-events";
                 "no restarts logged yet"
             } else {
                 "no readings logged yet"
             };
-            match File::open(&log) {
-                Ok(file) => csv_file(file, &format!("{filename}.csv")),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => text(404, missing),
-                Err(e) => text(500, &format!("{}: {e}", log.display())),
+            match reader.csv(events) {
+                Ok(Some(csv)) => csv_file(csv, &format!("{filename}.csv")),
+                Ok(None) => text(404, missing),
+                Err(e) => history_error(e),
             }
         }
         _ => {
@@ -167,9 +167,8 @@ fn query_param<'a>(url: &'a str, name: &str) -> Option<&'a str> {
 
 /// Samples for `?from=<ms>&to=<ms>` of the whole log, defaulting to the last 24 h. Long ranges
 /// are averaged into equal time buckets so a phone never receives more than `max_points` of them.
-fn history_json(dashboard: &Dashboard, url: &str) -> ResponseBox {
+fn history_json(reader: &history::Reader, url: &str) -> ResponseBox {
     let now_ms = history::unix_ms(SystemTime::now());
-    let interval_ms = crate::LOG_EVERY.as_millis() as u64;
     let raw_to = query_param(url, "to")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(now_ms);
@@ -184,88 +183,19 @@ fn history_json(dashboard: &Dashboard, url: &str) -> ResponseBox {
         .unwrap_or(DEFAULT_MAX_POINTS)
         .clamp(100, MAX_MAX_POINTS);
 
-    let first_ms = dashboard.history.first().map_or(now_ms, |s| s.time_ms);
-    let last_ms = dashboard.history.last().map_or(now_ms, |s| s.time_ms);
-    // Never outside there is data: the client uses the returned range to tell whether the
-    // samples it got cover the timeframe it is drawing.
-    let to_ms = raw_to.min(now_ms);
-    let from_ms = raw_from.max(first_ms).min(to_ms);
-    let in_range: Vec<Sample> = dashboard.history.range(from_ms, to_ms).copied().collect();
-    // A bucket is a multiple of the log interval, aligned to the epoch so panning keeps the same
-    // bucket edges. Enough buckets for the sample count and for the requested span.
-    let by_count = in_range.len().div_ceil(max_points).max(1);
-    let by_span = (to_ms - from_ms).div_ceil(interval_ms * max_points as u64).max(1) as usize;
-    let bucket = by_count.max(by_span);
-    let step_ms = interval_ms * bucket as u64;
-    let samples = if bucket == 1 {
-        in_range
-    } else {
-        average_into_buckets(&in_range, step_ms)
-    };
-    let events: Vec<Event> = dashboard
-        .events
-        .iter()
-        .filter(|event| event.time_ms >= from_ms && event.time_ms <= to_ms)
-        .copied()
-        .collect();
-    json_response(json!({
-        "now_ms": now_ms,
-        "first_ms": first_ms,
-        "last_ms": last_ms,
-        "interval_ms": interval_ms,
-        "step_ms": step_ms,
-        "total": dashboard.history.len(),
-        "from_ms": from_ms,
-        "to_ms": to_ms,
-        "samples": samples,
-        "events": events,
-    }))
+    match reader.range(now_ms, raw_from, raw_to, max_points as u64) {
+        Ok(range) => json_response(json!(range)),
+        Err(e) => history_error(e),
+    }
 }
 
-/// Averages the samples whose timestamps fall in the same `step_ms`-wide bucket (epoch-aligned).
-/// A bucket is placed at the mean time of its samples, so it never lands outside the data.
-fn average_into_buckets(samples: &[Sample], step_ms: u64) -> Vec<Sample> {
-    struct Bucket {
-        id: u64,
-        co2: u64,
-        t: f64,
-        h: f64,
-        time: u64,
-        n: u64,
-    }
-    impl Bucket {
-        fn finish(self, out: &mut Vec<Sample>) {
-            let n = self.n as f64;
-            out.push(Sample {
-                time_ms: (self.time as f64 / n).round() as u64,
-                co2_ppm: (self.co2 as f64 / n).round() as u16,
-                temperature_c: (self.t / n * 10.0).round() / 10.0,
-                humidity_percent: (self.h / n * 10.0).round() / 10.0,
-            });
-        }
-    }
-    let mut out = Vec::new();
-    let mut bucket: Option<Bucket> = None;
-    for sample in samples {
-        let id = sample.time_ms / step_ms;
-        if bucket.as_ref().is_some_and(|b| b.id != id) {
-            bucket.take().expect("checked above").finish(&mut out);
-        }
-        let b = bucket.get_or_insert(Bucket { id, co2: 0, t: 0.0, h: 0.0, time: 0, n: 0 });
-        b.co2 += sample.co2_ppm as u64;
-        b.t += sample.temperature_c;
-        b.h += sample.humidity_percent;
-        b.time += sample.time_ms;
-        b.n += 1;
-    }
-    if let Some(b) = bucket {
-        b.finish(&mut out);
-    }
-    out
+fn history_error(e: rusqlite::Error) -> ResponseBox {
+    eprintln!("Could not read history: {e}");
+    text(500, "Could not read history. Check the monitor's logs.")
 }
 
-fn csv_file(file: File, filename: &str) -> ResponseBox {
-    Response::from_file(file)
+fn csv_file(csv: history::Csv, filename: &str) -> ResponseBox {
+    Response::new(200.into(), Vec::new(), csv, None, None)
         .with_header(header("Content-Type", "text/csv; charset=utf-8"))
         .with_header(header(
             "Content-Disposition",
@@ -302,11 +232,18 @@ fn json_response(value: serde_json::Value) -> ResponseBox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::{Event, Sample};
     use serde_json::Value;
     use std::{
         fs,
         time::{Duration, Instant},
     };
+
+    fn empty_dashboard() -> (tempfile::TempDir, Mutex<Dashboard>) {
+        let dir = tempfile::tempdir().unwrap();
+        let dashboard = Dashboard::open(dir.path().join("log.csv"), None).unwrap();
+        (dir, Mutex::new(dashboard))
+    }
 
     fn get(url: &str, dashboard: &Mutex<Dashboard>) -> (u16, String, Vec<u8>) {
         let response = route(&Method::Get, url, dashboard);
@@ -336,16 +273,21 @@ mod tests {
 
     #[test]
     fn profiles_isolate_logs_and_restore_the_active_room_on_restart() -> io::Result<()> {
-        let dir = std::env::temp_dir().join(format!("air-profiles-{}", std::process::id()));
-        fs::create_dir(&dir)?;
-        let base = dir.join("custom.csv");
+        let dir = tempfile::tempdir()?;
+        let base = dir.path().join("custom.csv");
         let sample = Sample {
             time_ms: history::unix_ms(SystemTime::now()) / 1000 * 1000 - 120_000,
             co2_ppm: 710,
             temperature_c: 20.0,
             humidity_percent: 45.0,
         };
-        history::append(&base, sample)?;
+        let time = humantime::format_rfc3339_seconds(
+            SystemTime::UNIX_EPOCH + Duration::from_millis(sample.time_ms),
+        );
+        fs::write(
+            &base,
+            format!("time,co2_ppm,temperature_c,humidity_percent\n{time},710,20.0,45.0\n"),
+        )?;
         let dashboard = Mutex::new(Dashboard::open(base.clone(), Some(Duration::ZERO))?);
         let now = Instant::now();
         lock(&dashboard).record(
@@ -357,6 +299,7 @@ mod tests {
         );
         let readings = get("/readings.csv", &dashboard).2;
         let events = get("/events.csv", &dashboard).2;
+        assert!(events.ends_with(b",boot\n"));
         assert_eq!(
             change(&dashboard, json!({"action":"create","name":" Guest "})),
             200
@@ -386,7 +329,11 @@ mod tests {
             200
         );
         assert_eq!(json("/api/latest", &dashboard)["sample"], json!(guest));
-        let dashboard = Mutex::new(Dashboard::open(base.clone(), Some(Duration::ZERO))?);
+        drop(dashboard);
+        let dashboard = Mutex::new(Dashboard::open(
+            base.clone(),
+            Some(Duration::from_secs(3600)),
+        )?);
         assert_eq!(
             json("/api/profiles", &dashboard),
             json!({"active":1,"names":["Default","Office"]})
@@ -394,27 +341,23 @@ mod tests {
         assert_eq!(json("/api/history", &dashboard)["samples"], json!([guest]));
         assert_eq!(
             get("/readings.csv", &dashboard).2,
-            fs::read(dir.join("custom.profile-1.csv"))?
+            format!("time,co2_ppm,temperature_c,humidity_percent\n{time},480,20.0,45.0\n")
+                .as_bytes()
         );
-        assert_eq!(
-            get("/events.csv", &dashboard).2,
-            fs::read(dir.join("custom.profile-1-events.csv"))?
-        );
+        assert!(get("/events.csv", &dashboard).2.ends_with(b",restart\n"));
+        assert!(!dir.path().join("custom.profile-1.csv").exists());
 
         assert_eq!(change(&dashboard, json!({"action":"switch","id":0})), 200);
         assert_eq!(json("/api/history", &dashboard)["total"], 2);
         assert_eq!(get("/readings.csv", &dashboard).2, readings);
         assert_eq!(get("/events.csv", &dashboard).2, events);
         assert_eq!(Dashboard::open(base, None)?.profiles.active, 0);
-        fs::remove_dir_all(dir)
+        Ok(())
     }
 
     #[test]
     fn invalid_or_unsaved_changes_leave_the_current_profile_intact() -> io::Result<()> {
-        let dir = std::env::temp_dir().join(format!("air-profile-errors-{}", std::process::id()));
-        fs::create_dir(&dir)?;
-        let base = dir.join("log.csv");
-        let dashboard = Mutex::new(Dashboard::open(base.clone(), None)?);
+        let (dir, dashboard) = empty_dashboard();
         for request in [
             json!({"action":"create","name":"  "}),
             json!({"action":"create","name":" default "}),
@@ -424,7 +367,7 @@ mod tests {
         ] {
             assert_eq!(change(&dashboard, request), 400);
         }
-        fs::create_dir(base.with_extension("profiles.json.tmp"))?;
+        fs::create_dir(dir.path().join("log.profiles.json.tmp"))?;
         assert_eq!(
             change(&dashboard, json!({"action":"create","name":"Guest"})),
             500
@@ -433,13 +376,12 @@ mod tests {
             json("/api/profiles", &dashboard),
             json!({"active":0,"names":["Default"]})
         );
-        assert_eq!(lock(&dashboard).log(), base);
-        fs::remove_dir_all(dir)
+        Ok(())
     }
 
     #[test]
     fn serves_embedded_frontend_and_rejects_unknown_paths_and_methods() {
-        let dashboard = Mutex::default();
+        let (_dir, dashboard) = empty_dashboard();
         let (status, content_type, index) = get("/?from=phone", &dashboard);
         assert_eq!(
             (status, content_type.as_str()),
@@ -459,7 +401,7 @@ mod tests {
 
     #[test]
     fn api_reports_latest_reading_staleness_and_recent_history() {
-        let dashboard = Mutex::new(Dashboard::default());
+        let (_dir, dashboard) = empty_dashboard();
         assert_eq!(
             json("/api/latest", &dashboard),
             json!({"sample": null, "age_seconds": null, "stale": true,
@@ -476,18 +418,29 @@ mod tests {
         {
             let mut dashboard = lock(&dashboard);
             dashboard.latest = Some((sample(now_ms), Instant::now()));
+            let old = now_ms - history::WINDOW.as_millis() as u64 - 60_000;
+            dashboard.history.append(0, sample(old)).unwrap();
+            dashboard.history.append(0, sample(now_ms)).unwrap();
             dashboard
                 .history
-                .push(sample(now_ms - history::WINDOW.as_millis() as u64 - 60_000));
-            dashboard.history.push(sample(now_ms));
-            dashboard.events.push(Event {
-                time_ms: now_ms - history::WINDOW.as_millis() as u64 - 60_000,
-                kind: history::EventKind::Boot,
-            });
-            dashboard.events.push(Event {
-                time_ms: now_ms - 60_000,
-                kind: history::EventKind::Restart,
-            });
+                .append_event(
+                    0,
+                    Event {
+                        time_ms: old,
+                        kind: history::EventKind::Boot,
+                    },
+                )
+                .unwrap();
+            dashboard
+                .history
+                .append_event(
+                    0,
+                    Event {
+                        time_ms: now_ms - 60_000,
+                        kind: history::EventKind::Restart,
+                    },
+                )
+                .unwrap();
         }
         let latest = json("/api/latest", &dashboard);
         assert_eq!(latest["sample"]["co2_ppm"], 840);
@@ -508,7 +461,7 @@ mod tests {
 
     #[test]
     fn history_returns_any_range_and_averages_long_ones() {
-        let dashboard = Mutex::new(Dashboard::default());
+        let (_dir, dashboard) = empty_dashboard();
         let minute = 60_000u64;
         let now_ms = history::unix_ms(SystemTime::now());
         // 300 one-minute samples; a three-minute bucket holds exactly three each.
@@ -521,17 +474,27 @@ mod tests {
             humidity_percent: 50.0,
         };
         {
-            let mut dashboard = lock(&dashboard);
+            let dashboard = lock(&dashboard);
             for i in 0..300 {
-                dashboard.history.push(sample(i));
+                dashboard.history.append(0, sample(i)).unwrap();
             }
-            dashboard.events.push(Event {
-                time_ms: base + 105 * minute,
-                kind: history::EventKind::Boot,
-            });
+            dashboard
+                .history
+                .append_event(
+                    0,
+                    Event {
+                        time_ms: base + 105 * minute,
+                        kind: history::EventKind::Boot,
+                    },
+                )
+                .unwrap();
         }
         let h = json(
-            &format!("/api/history?from={}&to={}", base + 100 * minute, base + 110 * minute),
+            &format!(
+                "/api/history?from={}&to={}",
+                base + 100 * minute,
+                base + 110 * minute
+            ),
             &dashboard,
         );
         assert_eq!(h["samples"].as_array().unwrap().len(), 11);
@@ -539,7 +502,10 @@ mod tests {
         assert_eq!(h["step_ms"], minute);
         assert_eq!(h["total"], 300);
         assert_eq!(h["first_ms"], base);
-        assert_eq!(h["events"], json!([{"time_ms": base + 105 * minute, "kind": "boot"}]));
+        assert_eq!(
+            h["events"],
+            json!([{"time_ms": base + 105 * minute, "kind": "boot"}])
+        );
 
         // 300 samples with at most 100 points → three minutes per point, averaged.
         let h = json(
@@ -569,46 +535,53 @@ mod tests {
         );
         assert_eq!(h["from_ms"], base);
         let points = h["samples"].as_array().unwrap();
-        assert!((75..=100).contains(&points.len()), "{} points", points.len());
+        assert!(
+            (75..=100).contains(&points.len()),
+            "{} points",
+            points.len()
+        );
         assert_eq!(h["step_ms"].as_u64().unwrap() % minute, 0);
 
         assert_eq!(get("/api/history?from=100&to=50", &dashboard).0, 400);
     }
 
     #[test]
-    fn downloads_the_csv_log_once_it_exists() -> io::Result<()> {
-        let log = std::env::temp_dir().join(format!("air-monitor-web-{}.csv", std::process::id()));
-        let dashboard = Mutex::new(Dashboard::open(log.clone(), None)?);
+    fn downloads_the_csv_log_once_it_exists() {
+        let (_dir, dashboard) = empty_dashboard();
         assert_eq!(get("/readings.csv", &dashboard).0, 404);
-        std::fs::write(&log, "time,co2_ppm,temperature_c,humidity_percent\n")?;
+        lock(&dashboard).record(
+            Sample {
+                time_ms: 1_750_000_000_123,
+                co2_ppm: 750,
+                temperature_c: 21.5,
+                humidity_percent: 45.0,
+            },
+            Instant::now(),
+        );
         let (status, content_type, body) = get("/readings.csv", &dashboard);
-        std::fs::remove_file(&log)?;
         assert_eq!(
             (status, content_type.as_str()),
             (200, "text/csv; charset=utf-8")
         );
-        assert_eq!(body, b"time,co2_ppm,temperature_c,humidity_percent\n");
-        Ok(())
+        assert_eq!(
+            body,
+            b"time,co2_ppm,temperature_c,humidity_percent\n2025-06-15T15:06:40Z,750,21.5,45.0\n"
+        );
     }
 
     #[test]
-    fn downloads_the_restart_log_once_it_exists() -> io::Result<()> {
-        let log =
-            std::env::temp_dir().join(format!("air-monitor-web-events-{}.csv", std::process::id()));
-        let events = history::events_path(&log);
-        let _ = std::fs::remove_file(&events);
-        let dashboard = Mutex::new(Dashboard::open(log, None)?);
+    fn downloads_the_restart_log_once_it_exists() -> rusqlite::Result<()> {
+        let (_dir, dashboard) = empty_dashboard();
         assert_eq!(get("/events.csv", &dashboard).0, 404);
 
-        history::append_event(
-            &events,
+        lock(&dashboard).history.append_event(
+            0,
             Event {
                 time_ms: 1_750_000_000_000,
                 kind: history::EventKind::Boot,
             },
         )?;
         let (status, content_type, body) = get("/events.csv", &dashboard);
-        std::fs::remove_file(&events)?;
         assert_eq!(
             (status, content_type.as_str()),
             (200, "text/csv; charset=utf-8")

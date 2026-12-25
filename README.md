@@ -1,6 +1,6 @@
 # air-monitor-pi
 
-Room air-quality station in Rust. The Pi Zero W displays live CO2, temperature and relative humidity from a Sensirion SCD41 on a 128x64 SSD1306 OLED. It also serves a live web dashboard (Preact) and logs a reading every minute to a CSV file.
+Room air-quality station in Rust. The Pi Zero W displays live CO2, temperature and relative humidity from a Sensirion SCD41 on a 128x64 SSD1306 OLED. It also serves a live web dashboard (Preact) and logs a reading every minute to SQLite, with CSV downloads.
 
 ![Air monitor dashboard showing CO2, temperature, humidity and a 24-hour CO2 chart](docs/dashboard.png)
 
@@ -31,7 +31,7 @@ Use a 3.3V-compatible SCD41 breakout and follow the labels on the module. Keep t
 
 ## Build and deploy
 
-The program is cross-compiled on the Mac for the Pi Zero W (ARMv6) and copied over SSH. It tries OLED addresses `0x3C` and `0x3D`, starts the SCD41's periodic measurement (a new value every 5 seconds) and refreshes the display about every two seconds. The dashboard frontend in `web/` is built first and embedded in the binary, so only one file is copied.
+The program is cross-compiled on the Mac for the Pi Zero W (ARMv6) and copied over SSH. It tries OLED addresses `0x3C` and `0x3D`, starts the SCD41's periodic measurement (a new value every 5 seconds) and refreshes the display about every two seconds. The dashboard frontend in `web/` is built first and embedded in the binary along with SQLite, so only one file is copied. No database server or SQLite installation is needed on the Pi.
 
 ### One-time setup
 
@@ -79,13 +79,19 @@ The monitor starts with one profile, **Default**. Use **Rename** to give it a ro
 
 The selection applies to the whole Pi, not just your browser, and survives restarts. The charts, 24-hour ranges and both CSV downloads follow the active profile. Switching does not count as a restart. **Profiles are not private accounts:** anyone who can reach the dashboard can switch profiles and view their data.
 
-The Pi saves profile names and the active ID in `air-monitor.profiles.json`. The first profile uses `air-monitor.csv` and `air-monitor-events.csv`. Additional profiles use numbered files such as `air-monitor.profile-1.csv` and `air-monitor.profile-1-events.csv`. All names follow the location and stem of `AIR_MONITOR_LOG`. Back up the JSON file along with the CSVs. Renaming a profile does not rename its files.
+The Pi saves profile names and the active ID in `air-monitor.profiles.json`. All profiles share `air-monitor.sqlite3` in the working directory. Readings and start events are indexed by profile ID and timestamp, so renaming a profile keeps its history.
+
+### Upgrading from CSV and backing up
+
+Keep the same working directory and `AIR_MONITOR_LOG` setting. Before upgrading, back up the CSVs and profile JSON together. When it first creates the database, the monitor imports `air-monitor.csv`, `air-monitor-events.csv` and the numbered logs of every configured profile (for example, `air-monitor.profile-1.csv` and `air-monitor.profile-1-events.csv`). It leaves the CSVs untouched and **does not append to them or import them again**. Check the startup logs for skipped malformed rows or files with unexpected headers. If the import fails with a read or database error, it rolls back and retries on the next start.
+
+For a backup, stop the monitor and copy `air-monitor.sqlite3`, `air-monitor.sqlite3-wal` if present, and `air-monitor.profiles.json` if present. Restore them together into a clean directory before restarting. The write-ahead log (`-wal`) can contain committed readings that are not yet in the main database.
 
 ### Charts and logs
 
 All three charts share one timeframe. Use **+** and **−**, pinch, or hold Ctrl (⌘ on Mac) and scroll over a chart to zoom. Drag horizontally or use **←** and **→** to pan; **24 h** returns to the last day and **All** shows everything logged so far. A view ending at the latest reading follows new data; earlier views stay put.
 
-Only the visible range is downloaded, from the server's in-memory copy of the log: `GET /api/history?from=<unix ms>&to=<unix ms>&max_points=<n>` (without parameters it returns the last 24 hours, up to 2,000 samples). Ranges that hold more points than that are averaged into equal time buckets and the bar above the charts says so; zoom in to get the raw one-minute values back.
+Only the visible range is queried and downloaded: `GET /api/history?from=<unix ms>&to=<unix ms>&max_points=<n>` (without parameters it returns the last 24 hours, targeting 2,000 samples or fewer). SQLite averages long ranges into equal time buckets and the bar above the charts says so; zoom in to get the raw one-minute values back. Startup and profile switches no longer load the whole history into memory.
 
 The charts shade contextual reference ranges, chosen for sleep quality rather than for regulatory limits. The CO₂ and temperature bands come from a bedroom study that measured sleep efficiency against bedroom conditions (Basner et al. 2023, *Sleep Health*: 62 adults, 14 nights, wrist actigraphy): sleep efficiency was best at ≤ 780 ppm CO₂ and fell with higher CO₂; temperature above ~25 °C was associated with lower sleep efficiency. The 18 °C lower bound is the WHO cold-season minimum. The humidity target concerns indoor moisture and mold, not a proven sleep-quality range. These references are not individualized medical advice:
 
@@ -93,7 +99,7 @@ The charts shade contextual reference ranges, chosen for sleep quality rather th
 - [WHO Housing and health guidelines](https://www.who.int/publications/i/item/9789241550376)
 - [US EPA indoor humidity guidance](https://www.epa.gov/mold/interactive-mold-house-tour)
 
-Every minute, a reading is appended to the active profile's CSV in the program's working directory (`~/air-monitor.csv` for the first profile when started as above). The file grows by about 50 KB per day (about 19 MB per year):
+Use **Download the CSV log** on the dashboard to export all readings for the active profile. The monitor streams the CSV from SQLite. You can also run `curl -f http://<hostname>.local:8080/readings.csv -o readings.csv`. The format is unchanged:
 
 ```csv
 time,co2_ppm,temperature_c,humidity_percent
@@ -102,18 +108,14 @@ time,co2_ppm,temperature_c,humidity_percent
 
 Times are in UTC. The Pi has no real-time clock, so timestamps are correct once it has synced its time over the network. Minutes without a valid SCD41 reading are skipped and appear as gaps in the charts.
 
-Use **Download the CSV log** on the dashboard to download the active profile's readings. For the first profile, you can also run `scp <username>@<hostname>.local:~/air-monitor.csv .`.
-
-The program keeps all readings on disk. At startup it reads the whole log into memory (about 16 MB per year of samples) so the charts can show any part of it. If the CSV header doesn't match the one above, the program preserves the file under a timestamped name and starts a new log.
-
-The program also logs every start to the active profile's restart log next to the readings log (`time,event`, with `event` either `restart` or `boot`). A start counts as `boot` when no reading was logged in that profile since the kernel booted, and as `restart` otherwise (for example a service restart or a new build). The dashboard draws these as dashed vertical lines on all three charts and lists them with local timestamps; when the gap is long, it also shows the last reading before the start and how long the profile went without data. The event log's name follows `AIR_MONITOR_LOG` (`air-monitor-events.csv` for the default) and is downloadable from the dashboard's **Restart log** link (`GET /events.csv`).
+The program also logs every start on the Pi to the active profile. A start counts as `boot` when no reading was logged in that profile since the kernel booted, and as `restart` otherwise (for example a service restart or a new build). The dashboard draws these as dashed vertical lines on all three charts and lists them with local timestamps; when the gap is long, it also shows the last reading before the start and how long the profile went without data. Use **Restart log** (`GET /events.csv`) to export these events as `time,event`.
 
 Optional environment variables:
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `AIR_MONITOR_ADDR` | `0.0.0.0:8080` | Address and port of the dashboard |
-| `AIR_MONITOR_LOG` | `air-monitor.csv` | Path of the CSV log |
+| `AIR_MONITOR_LOG` | `air-monitor.csv` | Legacy CSV path used to locate the logs and profile JSON. The database replaces the `.csv` suffix with `.sqlite3`, or appends `.sqlite3` if there is no `.csv` suffix. |
 
 ### Run at boot
 
