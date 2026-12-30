@@ -291,6 +291,7 @@ function Readings({ profile, sample, live }: { profile: number; sample: Sample |
 
 function Card({ metric, sample, live, history }: { metric: Metric; sample: Sample | null; live: boolean; history?: History }) {
   const values = history?.samples.map(metric.pick) ?? []
+  const average = values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : undefined
   return (
     <article class={`card ${metric.key}${live ? '' : ' dim'}`}>
       <h2>{metric.label}</h2>
@@ -299,9 +300,15 @@ function Card({ metric, sample, live, history }: { metric: Metric; sample: Sampl
         <span class="unit">{metric.unit}</span>
       </p>
       <p class="range">
-        {values.length
-          ? `24 h: ${format(Math.min(...values), metric)} – ${format(Math.max(...values), metric)}`
-          : '24 h: no data yet'}
+        {average === undefined ? (
+          '24 h: no data yet'
+        ) : (
+          <>
+            24 h avg {format(average, metric)}
+            <br />
+            range {Math.min(...values).toFixed(metric.digits)}–{format(Math.max(...values), metric)}
+          </>
+        )}
       </p>
     </article>
   )
