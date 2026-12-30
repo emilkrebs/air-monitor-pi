@@ -71,7 +71,7 @@ If the program fails with `Permission denied` on `/dev/i2c-1`, add the user to t
 
 ## Web dashboard and log
 
-Open `http://<hostname>.local:8080` on any device on the same network. The dashboard shows the current readings, each card with its last-24-hour average and min–max range below it, whether they are live, and charts of the active profile's log (drawn with [TanStack Charts](https://tanstack.com/charts)). Hover over a chart, or focus it and use the arrow keys, to see the exact values at that minute in all three charts. It updates every two seconds. It has no login, so don't expose port 8080 to the internet.
+Open `http://<hostname>.local:8080` on any device on the same network. The dashboard shows the current readings, whether they are live, and charts of the active profile's log (drawn with [TanStack Charts](https://tanstack.com/charts)). Each card also shows the average and min–max range of the timeframe selected on the charts: all data, the last 24 hours, or the zoomed and panned view. Hover over a chart, or focus it and use the arrow keys, to see the exact values at that minute in all three charts. It updates every two seconds. It has no login, so don't expose port 8080 to the internet.
 
 ### Profiles for rooms and borrowers
 

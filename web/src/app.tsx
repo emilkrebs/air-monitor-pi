@@ -272,7 +272,7 @@ function Readings({ profile, sample, live }: { profile: number; sample: Sample |
     <>
       <section class="cards">
         {METRICS.map((metric) => (
-          <Card key={metric.key} metric={metric} sample={sample} live={live} history={summary.data} />
+          <Card key={metric.key} metric={metric} sample={sample} live={live} view={view} />
         ))}
       </section>
       {summary.failed && <p role="alert">Could not refresh the profile history.</p>}
@@ -289,9 +289,11 @@ function Readings({ profile, sample, live }: { profile: number; sample: Sample |
   )
 }
 
-function Card({ metric, sample, live, history }: { metric: Metric; sample: Sample | null; live: boolean; history?: History }) {
-  const values = history?.samples.map(metric.pick) ?? []
+function Card({ metric, sample, live, view }: { metric: Metric; sample: Sample | null; live: boolean; view?: Timeframe }) {
+  // The average and range follow the timeframe selected on the charts.
+  const values = view?.samples.map(metric.pick) ?? []
   const average = values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : undefined
+  const period = !view ? '' : view.full ? 'all data' : view.isLast24h ? '24 h' : `${view.duration / 3_600_000 < 24 ? `${Math.round(view.duration / 3_600_000)} h` : `${Math.round(view.duration / DAY_MS)} d`} view`
   return (
     <article class={`card ${metric.key}${live ? '' : ' dim'}`}>
       <h2>{metric.label}</h2>
@@ -301,12 +303,13 @@ function Card({ metric, sample, live, history }: { metric: Metric; sample: Sampl
       </p>
       <p class="range">
         {average === undefined ? (
-          '24 h: no data yet'
+          'No data in this timeframe'
         ) : (
           <>
-            24 h avg {format(average, metric)}
+            {period} avg {format(average, metric)}
             <br />
             range {Math.min(...values).toFixed(metric.digits)}–{format(Math.max(...values), metric)}
+            {view?.pending ? ' · loading…' : ''}
           </>
         )}
       </p>
